@@ -1,7 +1,9 @@
 {
-  "name": "vite-react-typescript-starter",
+  "name": "trueframes-ai",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Tri-stream PyTorch image forgery detection (RGB + SRM/Bayar + 8x8 DCT/ELA) with ONNX Web inference and Django REST API.",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "predev": "node scripts/copy-ort-wasm.mjs",
@@ -12,7 +14,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "lucide-react": "^0.344.0",
     "onnxruntime-web": "^1.31.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

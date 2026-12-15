@@ -1,7 +1,9 @@
-# Optional PyTorch deep learning training & tri-stream inference stack
+# Optional PyTorch deep learning training, ONNX export, and tri-stream inference stack
 -r requirements.txt
 torch>=2.2
 torchvision>=0.17
 scikit-learn>=1.4
 matplotlib>=3.8
 tqdm>=4.66
+onnx>=1.16
+onnxscript>=0.2
