@@ -134,7 +134,7 @@ if not DEBUG:
 
 FORGERY_MODEL_PATH = os.getenv(
     'FORGERY_MODEL_PATH',
-    str(BASE_DIR / 'detector' / 'trained_model.keras'),
+    str(BASE_DIR / 'detector' / 'trained_model.pt'),
 )
 
 REST_FRAMEWORK = {

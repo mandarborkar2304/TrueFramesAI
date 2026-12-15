@@ -1,6 +1,5 @@
 import io
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import numpy as np
 from django.test import SimpleTestCase
@@ -53,7 +52,7 @@ class ForensicsUnitTests(SimpleTestCase):
             self.assertIn(key, block_noise)
 
     def test_detector_handles_multiple_modes_without_trained_weights(self):
-        detector = ForgeryDetector(model_path=Path('/nonexistent/model.keras'), load_model=True)
+        detector = ForgeryDetector(model_path=Path('/nonexistent/model.pt'), load_model=True)
         self.assertFalse(detector.has_trained_model)
 
         for fmt, mode in [('JPEG', 'RGB'), ('PNG', 'RGBA'), ('PNG', 'L')]:
@@ -64,27 +63,9 @@ class ForensicsUnitTests(SimpleTestCase):
             result = detector.analyze_image(raw)
             self.assertEqual(result['analysis_mode'], 'forensics_heuristic')
             self.assertFalse(result['cnn_available'])
+            self.assertIsNone(result['localization_map_uri'])
             self.assertGreaterEqual(result['confidence'], 50.0)
             self.assertLessEqual(result['confidence'], 100.0)
-
-    def test_detector_dual_stream_tta_blending_with_mocked_model(self):
-        detector = ForgeryDetector(load_model=False)
-        mock_model = MagicMock()
-        mock_model.inputs = [MagicMock(), MagicMock()]
-        mock_model.predict.return_value = np.array([[0.92], [0.88]], dtype=np.float32)
-
-        detector.model = mock_model
-        detector.has_trained_model = True
-        detector.is_dual_stream = True
-        detector.decision_threshold = 0.5
-
-        raw = _encode_image(Image.new('RGB', (128, 128), (100, 120, 140)), fmt='JPEG')
-        result = detector.analyze_image(raw)
-
-        self.assertEqual(result['analysis_mode'], 'trained_cnn+forensics')
-        self.assertTrue(result['cnn_available'])
-        self.assertAlmostEqual(result['cnn_score'], 90.0, places=1)
-        self.assertEqual(mock_model.predict.call_count, 1)
 
     def test_invalid_bytes_raise_value_error(self):
         detector = ForgeryDetector(load_model=False)

@@ -16,28 +16,69 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
   });
 }
 
-function encodeCanvasAsJpegImage(canvas: HTMLCanvasElement, quality: number): Promise<HTMLImageElement> {
+function recompressJpeg(canvas: HTMLCanvasElement, quality: number): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const dataUrl = canvas.toDataURL('image/jpeg', quality);
     const img = new Image();
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error('Failed to recompress image for ELA.'));
-    img.src = dataUrl;
+    img.src = canvas.toDataURL('image/jpeg', quality);
   });
 }
 
-/**
- * Real client-side Canvas Error Level Analysis & 8x8 block/noise forensics fallback.
- * Used when the Django backend API is unreachable (e.g., static GitHub Pages preview).
- */
+/** Generate a clean authentic or spliced sample File for quick interactive testing. */
+export async function createSyntheticSampleFile(kind: 'authentic' | 'spliced'): Promise<File> {
+  const w = 320;
+  const h = 240;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D unavailable.');
+
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#e8eef5');
+  grad.addColorStop(1, '#c5d3e3');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.arc(96, 120, 44, 0, Math.PI * 2);
+  ctx.fill();
+
+  const baseJpeg = await recompressJpeg(canvas, 0.85);
+  ctx.drawImage(baseJpeg, 0, 0);
+
+  if (kind === 'spliced') {
+    // Splice an uncompressed high-contrast patch saved at a mismatched compression history
+    const patch = document.createElement('canvas');
+    patch.width = 96;
+    patch.height = 96;
+    const pCtx = patch.getContext('2d');
+    if (pCtx) {
+      pCtx.fillStyle = '#1a73e8';
+      pCtx.fillRect(0, 0, 96, 96);
+      for (let y = 0; y < 96; y += 6) {
+        pCtx.fillStyle = y % 12 === 0 ? '#ffffff' : '#0f172a';
+        pCtx.fillRect(10, y, 76, 3);
+      }
+      ctx.drawImage(patch, 180, 72);
+    }
+  }
+
+  const blob = await new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Blob failed'))), 'image/jpeg', 0.96),
+  );
+  return new File([blob], `sample_${kind}.jpg`, { type: 'image/jpeg' });
+}
+
+/** Real client-side Canvas ELA & 8x8 block/noise forensics fallback when backend API is absent. */
 export async function analyzeImageInBrowser(file: File): Promise<AnalysisResponse> {
   const img = await loadImageElement(file);
   const origWidth = img.naturalWidth || img.width;
   const origHeight = img.naturalHeight || img.height;
 
-  // Cap analysis canvas dimension to 640px for responsive in-browser pixel math.
-  const maxDim = 640;
-  const scaleFactor = Math.min(1, maxDim / Math.max(origWidth, origHeight, 1));
+  const scaleFactor = Math.min(1, 640 / Math.max(origWidth, origHeight, 1));
   const w = Math.max(32, Math.round(origWidth * scaleFactor));
   const h = Math.max(32, Math.round(origHeight * scaleFactor));
 
@@ -45,38 +86,32 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
   origCanvas.width = w;
   origCanvas.height = h;
   const origCtx = origCanvas.getContext('2d');
-  if (!origCtx) {
-    throw new Error('Canvas 2D context unavailable.');
-  }
+  if (!origCtx) throw new Error('Canvas 2D context unavailable.');
   origCtx.fillStyle = '#ffffff';
   origCtx.fillRect(0, 0, w, h);
   origCtx.drawImage(img, 0, 0, w, h);
 
   const origPixels = origCtx.getImageData(0, 0, w, h).data;
-  const resavedImg = await encodeCanvasAsJpegImage(origCanvas, 0.9);
+  const resavedImg = await recompressJpeg(origCanvas, 0.9);
 
   const elaCanvas = document.createElement('canvas');
   elaCanvas.width = w;
   elaCanvas.height = h;
   const elaCtx = elaCanvas.getContext('2d');
-  if (!elaCtx) {
-    throw new Error('Canvas 2D context unavailable.');
-  }
+  if (!elaCtx) throw new Error('Canvas 2D context unavailable.');
   elaCtx.drawImage(resavedImg, 0, 0, w, h);
   const resavedPixels = elaCtx.getImageData(0, 0, w, h).data;
 
   const heatmapImgData = elaCtx.createImageData(w, h);
   const heatmapOut = heatmapImgData.data;
 
-  const totalPixels = w * h;
-  const maxChannelDiffs = new Float32Array(totalPixels);
-  const gray = new Float32Array(totalPixels);
-
+  const n = w * h;
+  const maxDiffs = new Float32Array(n);
+  const gray = new Float32Array(n);
   const gridSums = new Float64Array(16);
   const gridCounts = new Uint32Array(16);
-
   let diffSum = 0;
-  let highErrCount = 0;
+  let highErr = 0;
 
   for (let y = 0; y < h; y++) {
     const gy = Math.min(3, Math.floor((y * 4) / h));
@@ -86,17 +121,14 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
       const dr = Math.abs(origPixels[idx] - resavedPixels[idx]);
       const dg = Math.abs(origPixels[idx + 1] - resavedPixels[idx + 1]);
       const db = Math.abs(origPixels[idx + 2] - resavedPixels[idx + 2]);
+      const md = Math.max(dr, dg, db);
+      maxDiffs[p] = md;
+      diffSum += md;
+      if (md > 15) highErr++;
 
-      const maxDiff = Math.max(dr, dg, db);
-      maxChannelDiffs[p] = maxDiff;
-      diffSum += maxDiff;
-      if (maxDiff > 15) highErrCount++;
-
-      const gx = Math.min(3, Math.floor((x * 4) / w));
-      const gIdx = gy * 4 + gx;
-      gridSums[gIdx] += maxDiff;
+      const gIdx = gy * 4 + Math.min(3, Math.floor((x * 4) / w));
+      gridSums[gIdx] += md;
       gridCounts[gIdx]++;
-
       gray[p] = 0.299 * origPixels[idx] + 0.587 * origPixels[idx + 1] + 0.114 * origPixels[idx + 2];
 
       heatmapOut[idx] = Math.min(255, dr * 12);
@@ -109,33 +141,25 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
   elaCtx.putImageData(heatmapImgData, 0, 0);
   const heatmapDataUri = elaCanvas.toDataURL('image/png');
 
-  const elaMean = diffSum / totalPixels;
-  let sqDiffSum = 0;
-  for (let i = 0; i < totalPixels; i++) {
-    const d = maxChannelDiffs[i] - elaMean;
-    sqDiffSum += d * d;
-  }
-  const elaStd = Math.sqrt(sqDiffSum / totalPixels);
+  const elaMean = diffSum / n;
+  let sqSum = 0;
+  for (let i = 0; i < n; i++) sqSum += (maxDiffs[i] - elaMean) ** 2;
+  const elaStd = Math.sqrt(sqSum / n);
+  const elaP95 = Float32Array.from(maxDiffs).sort()[Math.min(n - 1, Math.floor(n * 0.95))];
+  const highErrorRatio = highErr / n;
 
-  const sortedDiffs = Float32Array.from(maxChannelDiffs).sort();
-  const elaP95 = sortedDiffs[Math.min(totalPixels - 1, Math.floor(totalPixels * 0.95))];
-  const highErrorRatio = highErrCount / totalPixels;
-
-  const gridMeans: number[] = [];
-  for (let i = 0; i < 16; i++) {
-    if (gridCounts[i] > 0) gridMeans.push(gridSums[i] / gridCounts[i]);
-  }
-  const gridAvg = gridMeans.reduce((a, b) => a + b, 0) / Math.max(1, gridMeans.length);
-  const gridVar =
-    gridMeans.reduce((acc, val) => acc + (val - gridAvg) ** 2, 0) / Math.max(1, gridMeans.length);
-  const spatialCv = Math.sqrt(gridVar) / (gridAvg + 1e-5);
+  const gridMeans = Array.from({ length: 16 }, (_, i) =>
+    gridCounts[i] ? gridSums[i] / gridCounts[i] : 0,
+  ).filter((v) => v >= 0);
+  const gridAvg = gridMeans.reduce((a, b) => a + b, 0) / 16;
+  const spatialCv =
+    Math.sqrt(gridMeans.reduce((a, v) => a + (v - gridAvg) ** 2, 0) / 16) / (gridAvg + 1e-5);
 
   const elaScore = Math.min(
     100,
     Math.max(0, spatialCv * 44 + highErrorRatio * 210 + Math.max(0, elaP95 - 12) * 1.4),
   );
 
-  // 8x8 JPEG block boundary vs interior gradients
   let xbSum = 0;
   let xbCnt = 0;
   let xiSum = 0;
@@ -155,52 +179,37 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
   const boundaryRatio = xbSum / Math.max(1, xbCnt) / (xiSum / Math.max(1, xiCnt) + 1e-4);
   const blockScore = Math.min(100, Math.max(0, (boundaryRatio - 1) * 120));
 
-  // Local Laplacian noise variance across 4x4 grid
-  const patchSums = new Float64Array(16);
-  const patchSqSums = new Float64Array(16);
-  const patchCounts = new Uint32Array(16);
+  const pSums = new Float64Array(16);
+  const pSq = new Float64Array(16);
+  const pCnt = new Uint32Array(16);
   for (let y = 1; y < h - 1; y++) {
     const gy = Math.min(3, Math.floor((y * 4) / h));
     for (let x = 1; x < w - 1; x++) {
       const p = y * w + x;
-      const lap =
-        4 * gray[p] - gray[p - w] - gray[p + w] - gray[p - 1] - gray[p + 1];
-      const gx = Math.min(3, Math.floor((x * 4) / w));
-      const gIdx = gy * 4 + gx;
-      patchSums[gIdx] += lap;
-      patchSqSums[gIdx] += lap * lap;
-      patchCounts[gIdx]++;
+      const lap = 4 * gray[p] - gray[p - w] - gray[p + w] - gray[p - 1] - gray[p + 1];
+      const gIdx = gy * 4 + Math.min(3, Math.floor((x * 4) / w));
+      pSums[gIdx] += lap;
+      pSq[gIdx] += lap * lap;
+      pCnt[gIdx]++;
     }
   }
-
-  const patchVars: number[] = [];
-  for (let i = 0; i < 16; i++) {
-    if (patchCounts[i] > 0) {
-      const m = patchSums[i] / patchCounts[i];
-      patchVars.push(Math.max(0, patchSqSums[i] / patchCounts[i] - m * m));
-    }
-  }
-  const sortedVars = [...patchVars].sort((a, b) => a - b);
-  const medianVar = sortedVars[Math.floor(sortedVars.length / 2)] || 0;
-  const meanVar = patchVars.reduce((a, b) => a + b, 0) / Math.max(1, patchVars.length);
-  const varStd = Math.sqrt(
-    patchVars.reduce((acc, v) => acc + (v - meanVar) ** 2, 0) / Math.max(1, patchVars.length),
-  );
-  const noiseCv = varStd / (medianVar + 1e-4);
-  const suspiciousRegions = patchVars.filter((v) => v > medianVar * 2.5 + 1e-3).length;
+  const pVars = Array.from({ length: 16 }, (_, i) => {
+    if (!pCnt[i]) return 0;
+    const m = pSums[i] / pCnt[i];
+    return Math.max(0, pSq[i] / pCnt[i] - m * m);
+  });
+  const medianVar = [...pVars].sort((a, b) => a - b)[8] || 0;
+  const meanVar = pVars.reduce((a, b) => a + b, 0) / 16;
+  const noiseCv = Math.sqrt(pVars.reduce((a, v) => a + (v - meanVar) ** 2, 0) / 16) / (medianVar + 1e-4);
+  const suspiciousRegions = pVars.filter((v) => v > medianVar * 2.5 + 1e-3).length;
   const noiseScore = Math.min(100, Math.max(0, noiseCv * 26 + suspiciousRegions * 6));
 
-  const forensicProb = Math.min(
+  const prob = Math.min(
     0.99,
-    Math.max(
-      0.01,
-      0.5 * (elaScore / 100) + 0.25 * (blockScore / 100) + 0.25 * (noiseScore / 100),
-    ),
+    Math.max(0.01, 0.5 * (elaScore / 100) + 0.25 * (blockScore / 100) + 0.25 * (noiseScore / 100)),
   );
-  const isForged = forensicProb >= 0.5;
-  const confidence = (isForged ? forensicProb : 1 - forensicProb) * 100;
-
-  const format = (file.type.split('/')[1] || 'IMAGE').toUpperCase();
+  const isForged = prob >= 0.5;
+  const confidence = (isForged ? prob : 1 - prob) * 100;
 
   return {
     id: null,
@@ -210,15 +219,17 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
     image_url: null,
     is_forged: isForged,
     confidence: Number(confidence.toFixed(2)),
-    forgery_probability: Number((forensicProb * 100).toFixed(2)),
+    forgery_probability: Number((prob * 100).toFixed(2)),
     analysis_mode: 'forensics_heuristic',
     model_version: 'browser-forensics-v1',
     cnn_available: false,
     cnn_score: null,
+    localization_map_uri: null,
+    modality_gates: null,
     image_metadata: {
       width: origWidth,
       height: origHeight,
-      format,
+      format: (file.type.split('/')[1] || 'IMAGE').toUpperCase(),
     },
     ela: {
       score: Number(elaScore.toFixed(2)),
@@ -239,12 +250,12 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
       suspicious_regions: suspiciousRegions,
     },
     findings: [
-      'Backend API unreachable; executed real client-side Canvas ELA (Q90), 8×8 block, and Laplacian noise forensics in your browser.',
+      'Running client-side Canvas ELA (Q90), 8×8 macroblock, and Laplacian noise forensics (static browser runtime).',
       elaScore >= 55
-        ? 'Elevated localized JPEG error-level differences observed.'
-        : 'JPEG error levels appear relatively uniform across regions.',
+        ? 'Localized JPEG recompression residual variance exceeds baseline threshold.'
+        : 'JPEG recompression error levels appear spatially uniform.',
       ...(suspiciousRegions >= 3
-        ? [`${suspiciousRegions} of 16 regions exhibit divergent local noise variance.`]
+        ? [`${suspiciousRegions}/16 spatial patches show divergent Laplacian noise variance.`]
         : []),
     ],
   };

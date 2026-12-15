@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import logging
@@ -19,8 +20,7 @@ logger = logging.getLogger(__name__)
 
 ML_DIR = Path(__file__).resolve().parent
 DETECTOR_DIR = ML_DIR.parent
-DEFAULT_MODEL_PATH = DETECTOR_DIR / 'trained_model.keras'
-LEGACY_MODEL_PATH = DETECTOR_DIR / 'trained_model.h5'
+DEFAULT_MODEL_PATH = DETECTOR_DIR / 'trained_model.pt'
 DEFAULT_METADATA_PATH = DETECTOR_DIR / 'model_metadata.json'
 
 _detector_lock = threading.Lock()
@@ -52,13 +52,25 @@ def reset_detector() -> None:
         _detector_instance = None
 
 
+def _encode_localization_heatmap(prob_map: np.ndarray, target_size: tuple[int, int]) -> str:
+    """Render a 2D [0, 1] spatial tampering probability map as a crisp PNG heatmap."""
+    norm = np.clip(prob_map, 0.0, 1.0)
+    r = np.clip(norm * 2.0, 0.0, 1.0)
+    g = np.clip(1.0 - np.abs(norm - 0.5) * 2.0, 0.0, 1.0) * norm
+    b = np.clip((1.0 - norm) * 0.6, 0.0, 1.0)
+    rgb = np.stack([r, g, b], axis=-1)
+    img = Image.fromarray((rgb * 255.0).astype(np.uint8), mode='RGB')
+    img = img.resize(target_size, Image.Resampling.BILINEAR)
+    img.thumbnail((640, 640))
+    buf = io.BytesIO()
+    img.save(buf, format='PNG', optimize=True)
+    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+
 class ForgeryDetector:
     """
-    Production hybrid image forgery detector.
-
-    Combines signal-level forensics (Multi-Scale ELA, 8x8 JPEG block artifact grid,
-    Laplacian noise residuals, and CFA cross-channel correlation) with an optional
-    trained Dual-Stream (RGB + SRM/ELA) deep neural network using Test-Time Augmentation.
+    Production hybrid image forgery detector powered by PyTorch TrueFrameNet
+    (Tri-Stream RGB + SRM/Bayar + DCT/ELA) and vectorized NumPy forensics.
     """
 
     def __init__(
@@ -69,8 +81,9 @@ class ForgeryDetector:
     ):
         self.image_size = (224, 224)
         self.model = None
+        self.device = None
         self.has_trained_model = False
-        self.is_dual_stream = False
+        self.is_tri_stream = False
         self.decision_threshold = 0.5
         self.temperature = 1.0
         self.model_version = 'forensics-v2'
@@ -91,8 +104,6 @@ class ForgeryDetector:
                 return candidate
         if DEFAULT_MODEL_PATH.exists():
             return DEFAULT_MODEL_PATH
-        if LEGACY_MODEL_PATH.exists():
-            return LEGACY_MODEL_PATH
         return Path(model_path) if model_path else DEFAULT_MODEL_PATH
 
     def _resolve_metadata_path(self) -> Path:
@@ -108,9 +119,9 @@ class ForgeryDetector:
         try:
             data = json.loads(self.metadata_path.read_text(encoding='utf-8'))
             self.decision_threshold = float(data.get('optimal_threshold', 0.5))
-            self.temperature = max(0.25, float(data.get('temperature', 1.0)))
-            self.is_dual_stream = bool(data.get('dual_stream', False))
-            self.model_version = str(data.get('model_version', 'dual-stream-v1'))
+            self.temperature = max(0.2, float(data.get('temperature', 1.0)))
+            self.is_tri_stream = bool(data.get('tri_stream', True))
+            self.model_version = str(data.get('model_version', 'trueframenet-pytorch-v1'))
             size = data.get('input_size')
             if isinstance(size, list) and len(size) == 2:
                 self.image_size = (int(size[0]), int(size[1]))
@@ -119,56 +130,75 @@ class ForgeryDetector:
 
     def _load_saved_model(self, path: Path) -> None:
         try:
-            import tensorflow as tf
-            # Ensure custom serializable layers (SRMFilterLayer, SqueezeExciteBlock) are registered.
-            from . import architecture as _arch  # noqa: F401
+            import torch
+            from .architecture import TrueFrameNet
 
-            self.model = tf.keras.models.load_model(str(path))
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            checkpoint = torch.load(str(path), map_location=device, weights_only=True)
+            backbone = checkpoint.get('backbone_name', 'resnet50')
+            model = TrueFrameNet(backbone_name=backbone, pretrained=False)
+            model.load_state_dict(checkpoint['state_dict'])
+            model.to(device)
+            model.eval()
+
+            self.model = model
+            self.device = device
             self.has_trained_model = True
-            self.is_dual_stream = isinstance(self.model.inputs, list) and len(self.model.inputs) == 2
-            logger.info(
-                'Loaded trained %s model from %s',
-                'dual-stream' if self.is_dual_stream else 'single-stream',
-                path,
-            )
+            self.is_tri_stream = True
+            self.temperature = float(checkpoint.get('temperature', self.temperature))
+            logger.info('Loaded trained PyTorch TrueFrameNet (%s) from %s', backbone, path)
         except Exception as exc:
-            logger.warning('Could not load trained model at %s: %s', path, exc)
+            logger.warning('Could not load PyTorch checkpoint at %s: %s', path, exc)
             self.model = None
             self.has_trained_model = False
 
-    def _predict_cnn_tta(self, rgb_image: Image.Image, ela_array: np.ndarray | None) -> float | None:
-        """Run 2x Test-Time Augmentation (original + horizontal flip) with optional temperature scaling."""
+    def _predict_pytorch_tta(
+        self,
+        rgb_image: Image.Image,
+        ela_array: np.ndarray,
+    ) -> dict[str, Any] | None:
+        """Run 2x Test-Time Augmentation with PyTorch TrueFrameNet under torch.inference_mode."""
         if not self.has_trained_model or self.model is None:
             return None
 
+        import torch
+
         resized_rgb = rgb_image.resize(self.image_size, Image.Resampling.BILINEAR)
-        rgb_norm = np.asarray(resized_rgb, dtype=np.float32) / 255.0
-        rgb_batch = np.stack([rgb_norm, np.fliplr(rgb_norm)], axis=0)
+        rgb_np = np.asarray(resized_rgb, dtype=np.float32) / 255.0
 
-        with self._predict_lock:
-            if self.is_dual_stream and ela_array is not None:
-                ela_img = Image.fromarray((np.clip(ela_array, 0.0, 1.0) * 255.0).astype(np.uint8))
-                ela_resized = np.asarray(
-                    ela_img.resize(self.image_size, Image.Resampling.BILINEAR),
-                    dtype=np.float32,
-                ) / 255.0
-                ela_batch = np.stack([ela_resized, np.fliplr(ela_resized)], axis=0)
-                preds = self.model.predict([rgb_batch, ela_batch], verbose=0).ravel()
-            else:
-                # Legacy single-stream ResNetV2 preprocessing compatibility
-                import tensorflow as tf
+        ela_img = Image.fromarray((np.clip(ela_array, 0.0, 1.0) * 255.0).astype(np.uint8))
+        ela_np = np.asarray(ela_img.resize(self.image_size, Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
 
-                resnet_batch = tf.keras.applications.resnet_v2.preprocess_input(rgb_batch * 255.0)
-                preds = self.model.predict(resnet_batch, verbose=0).ravel()
+        # 2x TTA batch: [original, horizontally flipped]
+        rgb_batch = np.stack([rgb_np, np.fliplr(rgb_np)], axis=0).transpose(0, 3, 1, 2)
+        ela_batch = np.stack([ela_np, np.fliplr(ela_np)], axis=0).transpose(0, 3, 1, 2)
 
-        raw_prob = float(np.clip(np.mean(preds), 1e-6, 1.0 - 1e-6))
-        if abs(self.temperature - 1.0) > 1e-3:
-            logit = float(np.log(raw_prob / (1.0 - raw_prob)))
-            raw_prob = float(1.0 / (1.0 + np.exp(-logit / self.temperature)))
-        return raw_prob
+        dev = self.device or torch.device('cpu')
+        rgb_tensor = torch.from_numpy(rgb_batch).to(dev)
+        ela_tensor = torch.from_numpy(ela_batch).to(dev)
+
+        with self._predict_lock, torch.inference_mode():
+            out = self.model(rgb_tensor, ela_tensor)
+            logits = out['logits'].squeeze(-1) / self.temperature
+            probs = torch.sigmoid(logits).detach().cpu().numpy()
+            loc_maps = out['localization_map'].squeeze(1).detach().cpu().numpy()
+            gates = out['modality_gates'].mean(dim=0).detach().cpu().numpy()
+
+        avg_prob = float(np.clip(probs.mean(), 1e-6, 1.0 - 1e-6))
+        avg_loc = 0.5 * (loc_maps[0] + np.fliplr(loc_maps[1]))
+
+        return {
+            'cnn_prob': avg_prob,
+            'localization_uri': _encode_localization_heatmap(avg_loc, rgb_image.size),
+            'modality_gates': {
+                'semantic_rgb': round(float(gates[0]), 3),
+                'noise_srm_bayar': round(float(gates[1]), 3),
+                'frequency_ela_dct': round(float(gates[2]), 3),
+            },
+        }
 
     def analyze_image(self, image_data: bytes) -> dict[str, Any]:
-        """Validate image bytes and return full forensic + optional CNN diagnostic report."""
+        """Validate image bytes and execute signal-level forensics + optional PyTorch TrueFrameNet."""
         try:
             with Image.open(io.BytesIO(image_data)) as probe:
                 probe.verify()
@@ -181,13 +211,15 @@ class ForgeryDetector:
         rgb_image = normalize_rgb_image(raw_image)
         width, height = rgb_image.size
 
-        ela = perform_multi_scale_ela(
-            rgb_image,
-            return_tensor_map=self.has_trained_model and self.is_dual_stream,
-        )
+        ela = perform_multi_scale_ela(rgb_image, return_tensor_map=self.has_trained_model)
         ela_tensor = ela.pop('ela_array', None)
         block_noise = compute_block_and_noise_forensics(rgb_image)
-        cnn_prob = self._predict_cnn_tta(rgb_image, ela_tensor)
+
+        neural_out = (
+            self._predict_pytorch_tta(rgb_image, ela_tensor)
+            if self.has_trained_model and ela_tensor is not None
+            else None
+        )
 
         forensic_prob = float(
             np.clip(
@@ -200,11 +232,13 @@ class ForgeryDetector:
             )
         )
 
-        if cnn_prob is not None:
-            combined_prob = float(np.clip(0.72 * cnn_prob + 0.28 * forensic_prob, 0.01, 0.99))
+        if neural_out is not None:
+            cnn_prob = neural_out['cnn_prob']
+            combined_prob = float(np.clip(0.75 * cnn_prob + 0.25 * forensic_prob, 0.01, 0.99))
             threshold = self.decision_threshold
             analysis_mode = 'trained_cnn+forensics'
         else:
+            cnn_prob = None
             combined_prob = forensic_prob
             threshold = 0.5
             analysis_mode = 'forensics_heuristic'
@@ -228,9 +262,9 @@ class ForgeryDetector:
             )
         if block_noise['cfa_score'] >= 45:
             findings.append('Reduced inter-channel high-frequency correlation (possible resampling/splicing).')
-        if cnn_prob is None:
+        if neural_out is None:
             findings.append(
-                'No trained dual-stream CNN weights deployed; verdict uses deterministic multi-signal forensics.'
+                'No trained PyTorch TrueFrameNet checkpoint deployed; verdict uses deterministic multi-signal forensics.'
             )
 
         return {
@@ -241,6 +275,8 @@ class ForgeryDetector:
             'model_version': self.model_version,
             'cnn_available': cnn_prob is not None,
             'cnn_score': round(cnn_prob * 100.0, 2) if cnn_prob is not None else None,
+            'localization_map_uri': neural_out['localization_uri'] if neural_out else None,
+            'modality_gates': neural_out['modality_gates'] if neural_out else None,
             'image_metadata': {
                 'width': width,
                 'height': height,

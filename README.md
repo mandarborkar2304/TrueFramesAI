@@ -1,16 +1,17 @@
-# TrueFrame AI
+# TrueFrame
 
-TrueFrame AI is an image forensics and forgery detection web application powered by a **React + TypeScript + Tailwind CSS** frontend and a **Django REST Framework + NumPy/Pillow/TensorFlow** backend.
+TrueFrame is an image forensics and manipulation detection research project powered by a **PyTorch Tri-Stream Neural Architecture (`TrueFrameNet`)**, **NumPy/Pillow signal-level forensics**, a **Django REST Framework** API, and a minimal **React + TypeScript** workbench.
 
-## Key Capabilities
+## Architecture Highlights
 
-- **Multi-Signal Digital Forensics**:
-  - **Multi-Scale Error Level Analysis (ELA)**: Vectorized NumPy Q90 & Q75 JPEG re-compression comparison with 4×4 spatial variance and amplified PNG heatmap generation.
-  - **8×8 JPEG Block Grid & Noise Residuals**: Detects macroblock boundary discontinuities, quadrant grid dispersion, 4×4 Laplacian noise variance outliers, and RGB cross-channel (CFA) correlation drops.
-- **Production Dual-Stream Deep Learning Architecture**:
-  - Combines a pretrained `EfficientNetB0` / `ResNet50V2` RGB branch with a dedicated Forensic Residual stream (**5×5 SRM high-pass filters + ELA input + Squeeze-and-Excitation channel attention**), two-phase fine-tuning, F1-optimal threshold calibration, and 2× Test-Time Augmentation (TTA).
-  - When no trained checkpoint is deployed, TrueFrame transparently operates in `forensics_heuristic` mode rather than using untrained random weights.
-- **Privacy-First API**: Stateless in-memory analysis by default; signed-in users can opt in to save reports to isolated per-user history.
+- **Tri-Stream PyTorch Network (`backend/detector/ml/architecture.py`)**:
+  - **Semantic Stream**: `ResNet50` / `EfficientNet-B0` (`torchvision`) with dual Global Avg + Max pooling and two-phase fine-tuning.
+  - **Noise Residual Stream**: 9 fixed **SRM (`SRMConv2d`)** high-pass filters with TLU truncation + **Bayar Constrained Convolutions (`BayarConv2d`)** + **CBAM** channel-spatial attention.
+  - **Frequency & Compression Stream**: Exact 8×8 **2D-DCT Spectral Extractor (`DCTFrequencyExtractor`)** + Multi-Scale **ELA** residual map + **CBAM**.
+  - **Cross-Modal Gated Fusion & Spatial Localization**: Learned softmax modality gates, auxiliary pixel-level tampering localization heatmap, **2× Test-Time Augmentation (TTA)**, and post-hoc **Temperature Scaling** (`L-BFGS`).
+- **Signal-Level Forensic Engine (`backend/detector/ml/forensics.py`)**:
+  - Multi-scale JPEG (`Q=90` & `Q=75`) Error Level Analysis, 8×8 macroblock grid dispersion, 4×4 patch Laplacian noise variance, and RGB cross-channel CFA correlation.
+- **Minimal Research Workbench**: Clean light interface with interactive Side-by-Side / ELA / Localization inspection, synthetic authentic vs. spliced sample generators, and seamless client-side Canvas ELA fallback on static hosts (GitHub Pages).
 
 ## Documentation
 
@@ -20,31 +21,29 @@ TrueFrame AI is an image forensics and forgery detection web application powered
 
 ## Quick Start
 
-### 1. Backend
+### 1. Backend & PyTorch Suite
 
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-ml.txt
 copy .env.example .env
 python manage.py migrate
-python manage.py test detector
+python manage.py test detector -v 2
 python manage.py runserver
 ```
 
-*(Optional DL Training — Python 3.10–3.12 recommended for TensorFlow)*:
+### 2. Train `TrueFrameNet` (CASIA Dataset)
 
 ```powershell
-pip install -r requirements-ml.txt
-python -m detector.ml.train --authentic-dir path\to\CASIA\Au --tampered-dir path\to\CASIA\Tp
+cd backend
+python -m detector.ml.train --authentic-dir path\to\CASIA\Au --tampered-dir path\to\CASIA\Tp --backbone resnet50
 ```
 
-### 2. Frontend
+### 3. Frontend
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
-
-Vite proxies `/api` and `/media` to `http://127.0.0.1:8000` (override with `VITE_API_TARGET`).

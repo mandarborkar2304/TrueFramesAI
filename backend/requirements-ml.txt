@@ -1,6 +1,7 @@
-# Optional deep learning training & dual-stream CNN inference (Python 3.10 - 3.12 recommended)
+# Optional PyTorch deep learning training & tri-stream inference stack
 -r requirements.txt
-tensorflow>=2.15
+torch>=2.2
+torchvision>=0.17
 scikit-learn>=1.4
 matplotlib>=3.8
 tqdm>=4.66

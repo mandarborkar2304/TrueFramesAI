@@ -1,215 +1,201 @@
 """
-Production Dual-Stream CNN Architecture for Image Forgery Detection.
+TrueFrameNet: Tri-Stream Forensic Architecture in PyTorch.
 
-Combines:
-1. Semantic RGB Backbone (EfficientNetB0 or ResNet50V2) with Global Avg + Max Pooling.
-2. Forensic Noise & Compression Stream:
-   - Fixed 5x5 SRM (Steganalysis Rich Model) high-pass noise filters on RGB input.
-   - Concatenated with amplified Error Level Analysis (ELA) residual input.
-   - Squeeze-and-Excitation (SE) channel attention over forensic feature maps.
-3. Layer-normalized Fusion Head with label-smoothed binary output.
+Streams:
+1. Semantic Stream: Pretrained ResNet50 / EfficientNet-B0 backbone.
+2. Noise Residual Stream: SRMConv2d + BayarConv2d + CBAM residual encoder.
+3. Compression & Frequency Stream: Multi-Scale ELA + 8x8 DCT spectral bands + CBAM.
+
+Outputs:
+- Global manipulation logit (B, 1)
+- Spatial tampering localization map (B, 1, H, W)
+- Modality reliability gates (B, 3) for interpretability
 """
 
 from typing import Literal
 
-import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision import models
 
-BackboneName = Literal['efficientnet_b0', 'resnet50v2']
+from .attention import CBAM, CrossModalGatedFusion
+from .srm_layers import BayarConv2d, DCTFrequencyExtractor, SRMConv2d
 
-
-def _srm_kernels() -> np.ndarray:
-    """Return 3 canonical 5x5 SRM high-pass residual kernels shaped (5, 5, 3, 3)."""
-    k1 = np.array(
-        [
-            [0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0],
-            [0, 1, -2, 1, 0],
-            [0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0],
-        ],
-        dtype=np.float32,
-    ) / 2.0
-
-    k2 = np.array(
-        [
-            [0, 0, 0, 0, 0],
-            [0, -1, 2, -1, 0],
-            [0, 2, -4, 2, 0],
-            [0, -1, 2, -1, 0],
-            [0, 0, 0, 0, 0],
-        ],
-        dtype=np.float32,
-    ) / 4.0
-
-    k3 = np.array(
-        [
-            [-1, 2, -2, 2, -1],
-            [2, -6, 8, -6, 2],
-            [-2, 8, -12, 8, -2],
-            [2, -6, 8, -6, 2],
-            [-1, 2, -2, 2, -1],
-        ],
-        dtype=np.float32,
-    ) / 12.0
-
-    # Broadcast each 5x5 kernel uniformly across the 3 RGB input channels -> (5, 5, 3, 3)
-    stacked = np.stack([k1, k2, k3], axis=-1)  # (5, 5, 3)
-    kernels = np.repeat(stacked[:, :, np.newaxis, :], 3, axis=2) / 3.0
-    return kernels.astype(np.float32)
+BackboneName = Literal['resnet50', 'efficientnet_b0']
 
 
-def build_dual_stream_model(
-    input_shape: tuple[int, int, int] = (224, 224, 3),
-    backbone_name: BackboneName = 'efficientnet_b0',
-    dropout_rate: float = 0.4,
-    learning_rate: float = 1e-3,
-):
-    """Build and compile the dual-stream (RGB + SRM/ELA) Keras model."""
-    import tensorflow as tf
-
-    @tf.keras.saving.register_keras_serializable(package='TrueFrame')
-    class SRMFilterLayer(tf.keras.layers.Layer):
-        """Fixed Steganalysis Rich Model high-pass noise residual extractor."""
-
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.trainable = False
-            self._kernel_tensor = tf.constant(_srm_kernels(), dtype=tf.float32)
-
-        def call(self, inputs):
-            # Inputs expected in [0, 1]; apply depthwise-like high-pass filters and clamp outliers.
-            residual = tf.nn.conv2d(inputs, self._kernel_tensor, strides=1, padding='SAME')
-            return tf.clip_by_value(residual, -3.0, 3.0)
-
-        def get_config(self):
-            return super().get_config()
-
-    @tf.keras.saving.register_keras_serializable(package='TrueFrame')
-    class SqueezeExciteBlock(tf.keras.layers.Layer):
-        """Channel attention block weighting informative forensic feature maps."""
-
-        def __init__(self, ratio: int = 8, **kwargs):
-            super().__init__(**kwargs)
-            self.ratio = ratio
-            self.pool = None
-            self.fc1 = None
-            self.fc2 = None
-
-        def build(self, input_shape_tensor):
-            channels = int(input_shape_tensor[-1])
-            reduced = max(4, channels // self.ratio)
-            self.pool = tf.keras.layers.GlobalAveragePooling2D(keepdims=True)
-            self.fc1 = tf.keras.layers.Dense(reduced, activation='swish')
-            self.fc2 = tf.keras.layers.Dense(channels, activation='sigmoid')
-
-        def call(self, inputs):
-            scale = self.pool(inputs)
-            scale = self.fc1(scale)
-            scale = self.fc2(scale)
-            return inputs * scale
-
-        def get_config(self):
-            cfg = super().get_config()
-            cfg.update({'ratio': self.ratio})
-            return cfg
-
-    rgb_input = tf.keras.Input(shape=input_shape, name='rgb_input')
-    ela_input = tf.keras.Input(shape=input_shape, name='ela_input')
-
-    # --- Stream A: Semantic RGB Backbone ---
-    if backbone_name == 'efficientnet_b0':
-        rgb_scaled = tf.keras.layers.Rescaling(255.0, name='effnet_scale')(rgb_input)
-        backbone = tf.keras.applications.EfficientNetB0(
-            include_top=False,
-            weights='imagenet',
-            input_shape=input_shape,
+class _ForensicConvBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, downsample: bool = True):
+        super().__init__()
+        stride = 2 if downsample else 1
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.GELU(),
+            nn.Conv2d(out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.GELU(),
+            CBAM(out_ch),
         )
-        backbone_features = backbone(rgb_scaled, training=False)
-    elif backbone_name == 'resnet50v2':
-        rgb_scaled = tf.keras.layers.Rescaling(2.0, offset=-1.0, name='resnet_scale')(rgb_input)
-        backbone = tf.keras.applications.ResNet50V2(
-            include_top=False,
-            weights='imagenet',
-            input_shape=input_shape,
-        )
-        backbone_features = backbone(rgb_scaled, training=False)
-    else:
-        raise ValueError(f'Unsupported backbone: {backbone_name}')
 
-    backbone.trainable = False
-    backbone._name = 'rgb_backbone'
-
-    gap_rgb = tf.keras.layers.GlobalAveragePooling2D()(backbone_features)
-    gmp_rgb = tf.keras.layers.GlobalMaxPooling2D()(backbone_features)
-    rgb_embed = tf.keras.layers.Concatenate()([gap_rgb, gmp_rgb])
-    rgb_embed = tf.keras.layers.Dense(256, activation='swish')(rgb_embed)
-
-    # --- Stream B: Forensic Noise (SRM) + ELA Residual Branch ---
-    srm_residuals = SRMFilterLayer(name='srm_highpass')(rgb_input)
-    forensic_stack = tf.keras.layers.Concatenate(name='forensic_concat')([srm_residuals, ela_input])
-
-    f = tf.keras.layers.Conv2D(32, 3, padding='same', activation='swish')(forensic_stack)
-    f = tf.keras.layers.BatchNormalization()(f)
-    f = tf.keras.layers.MaxPooling2D(2)(f)
-
-    f = tf.keras.layers.Conv2D(64, 3, padding='same', activation='swish')(f)
-    f = tf.keras.layers.BatchNormalization()(f)
-    f = SqueezeExciteBlock(name='forensic_se_block')(f)
-    f = tf.keras.layers.MaxPooling2D(2)(f)
-
-    f = tf.keras.layers.Conv2D(128, 3, padding='same', activation='swish')(f)
-    f = tf.keras.layers.BatchNormalization()(f)
-    forensic_embed = tf.keras.layers.GlobalAveragePooling2D()(f)
-
-    # --- Fusion & Classification Head ---
-    fused = tf.keras.layers.Concatenate(name='stream_fusion')([rgb_embed, forensic_embed])
-    fused = tf.keras.layers.LayerNormalization()(fused)
-    fused = tf.keras.layers.Dropout(dropout_rate)(fused)
-    fused = tf.keras.layers.Dense(256, activation='swish')(fused)
-    fused = tf.keras.layers.Dropout(dropout_rate * 0.75)(fused)
-    output = tf.keras.layers.Dense(1, activation='sigmoid', name='forgery_probability')(fused)
-
-    model = tf.keras.Model(inputs=[rgb_input, ela_input], outputs=output, name='TrueFrameDualStream')
-
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
-        loss=tf.keras.losses.BinaryCrossentropy(label_smoothing=0.05),
-        metrics=[
-            'accuracy',
-            tf.keras.metrics.AUC(name='auc'),
-            tf.keras.metrics.Precision(name='precision'),
-            tf.keras.metrics.Recall(name='recall'),
-        ],
-    )
-    return model
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
 
 
-def unfreeze_backbone_for_finetuning(
-    model,
-    unfreeze_last_n: int = 30,
-    learning_rate: float = 1e-5,
-) -> None:
-    """Phase 2 helper: unfreeze top backbone layers (keeping BatchNorm frozen) for fine-tuning."""
-    import tensorflow as tf
+class TrueFrameNet(nn.Module):
+    """Tri-stream forensic neural network with cross-modal gated fusion and spatial localization."""
 
-    backbone = model.get_layer('rgb_backbone')
-    backbone.trainable = True
+    def __init__(
+        self,
+        backbone_name: BackboneName = 'resnet50',
+        pretrained: bool = True,
+        embed_dim: int = 256,
+        dropout_rate: float = 0.35,
+    ):
+        super().__init__()
+        self.backbone_name = backbone_name
+        self.embed_dim = embed_dim
 
-    total_layers = len(backbone.layers)
-    cutoff = max(0, total_layers - unfreeze_last_n)
-    for idx, layer in enumerate(backbone.layers):
-        if idx < cutoff or isinstance(layer, tf.keras.layers.BatchNormalization):
-            layer.trainable = False
+        # ImageNet normalization buffers for Stream 1
+        self.register_buffer('img_mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('img_std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+        # --- Stream 1: Semantic RGB Backbone ---
+        if backbone_name == 'resnet50':
+            weights = models.ResNet50_Weights.DEFAULT if pretrained else None
+            base = models.resnet50(weights=weights)
+            backbone_dim = 2048
+            self.backbone = nn.Sequential(
+                base.conv1,
+                base.bn1,
+                base.relu,
+                base.maxpool,
+                base.layer1,
+                base.layer2,
+                base.layer3,
+                base.layer4,
+            )
+        elif backbone_name == 'efficientnet_b0':
+            weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+            base = models.efficientnet_b0(weights=weights)
+            backbone_dim = 1280
+            self.backbone = base.features
         else:
-            layer.trainable = True
+            raise ValueError(f'Unsupported PyTorch backbone: {backbone_name}')
 
-    model.compile(
-        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
-        loss=tf.keras.losses.BinaryCrossentropy(label_smoothing=0.05),
-        metrics=[
-            'accuracy',
-            tf.keras.metrics.AUC(name='auc'),
-            tf.keras.metrics.Precision(name='precision'),
-            tf.keras.metrics.Recall(name='recall'),
-        ],
-    )
+        self.rgb_proj = nn.Sequential(
+            nn.Linear(backbone_dim * 2, embed_dim),
+            nn.LayerNorm(embed_dim),
+            nn.GELU(),
+        )
+
+        # --- Stream 2: SRM + Bayar Noise Residual Stream ---
+        self.srm_layer = SRMConv2d(threshold=3.0)
+        self.bayar_layer = BayarConv2d(in_channels=3, out_channels=12, kernel_size=5)
+        self.noise_stem = nn.Sequential(
+            nn.Conv2d(9 + 12, 32, kernel_size=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.GELU(),
+        )
+        self.noise_enc = nn.Sequential(
+            _ForensicConvBlock(32, 64, downsample=True),
+            _ForensicConvBlock(64, 128, downsample=True),
+            _ForensicConvBlock(128, embed_dim, downsample=True),
+        )
+
+        # --- Stream 3: Multi-Scale ELA + 8x8 DCT Frequency Stream ---
+        self.dct_extractor = DCTFrequencyExtractor(block_size=8)
+        self.freq_stem = nn.Sequential(
+            nn.Conv2d(3 + 4, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.GELU(),
+        )
+        self.freq_enc = nn.Sequential(
+            _ForensicConvBlock(32, 64, downsample=True),
+            _ForensicConvBlock(64, 128, downsample=True),
+            _ForensicConvBlock(128, embed_dim, downsample=True),
+        )
+
+        # --- Cross-Modal Fusion & Classification Head ---
+        self.fusion = CrossModalGatedFusion(embed_dim=embed_dim, num_modalities=3)
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout_rate),
+            nn.Linear(embed_dim * 3, embed_dim),
+            nn.GELU(),
+            nn.Dropout(dropout_rate * 0.75),
+            nn.Linear(embed_dim, 1),
+        )
+
+        # --- Spatial Forgery Localization Decoder (1/8 -> full resolution) ---
+        self.localization_head = nn.Sequential(
+            nn.Conv2d(embed_dim * 2, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.GELU(),
+            nn.Conv2d(128, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.GELU(),
+            nn.Conv2d(32, 1, kernel_size=1),
+        )
+
+    def freeze_backbone(self) -> None:
+        for param in self.backbone.parameters():
+            param.requires_grad = False
+
+    def unfreeze_backbone_top(self, num_modules: int = 2) -> None:
+        """Phase 2 fine-tuning: unfreeze top semantic stages while keeping BatchNorm frozen."""
+        children = list(self.backbone.children())
+        cutoff = max(0, len(children) - num_modules)
+        for idx, child in enumerate(children):
+            trainable = idx >= cutoff
+            for module in child.modules():
+                if isinstance(module, (nn.BatchNorm2d, nn.SyncBatchNorm)):
+                    module.eval()
+                    for param in module.parameters():
+                        param.requires_grad = False
+                else:
+                    for param in module.parameters():
+                        param.requires_grad = trainable
+
+    def forward(self, rgb: torch.Tensor, ela: torch.Tensor) -> dict[str, torch.Tensor]:
+        """
+        Args:
+            rgb: Float tensor (B, 3, H, W) scaled to [0, 1].
+            ela: Float tensor (B, 3, H, W) scaled to [0, 1].
+        """
+        _, _, h, w = rgb.shape
+
+        # Stream 1: Semantic RGB
+        rgb_norm = (rgb - self.img_mean) / self.img_std
+        sem_feat = self.backbone(rgb_norm)
+        sem_gap = sem_feat.mean(dim=(-2, -1))
+        sem_gmp = sem_feat.amax(dim=(-2, -1))
+        rgb_embed = self.rgb_proj(torch.cat([sem_gap, sem_gmp], dim=-1))
+
+        # Stream 2: SRM + Bayar Noise Residuals
+        noise_cat = torch.cat([self.srm_layer(rgb), self.bayar_layer(rgb)], dim=1)
+        noise_feat = self.noise_enc(self.noise_stem(noise_cat))
+        noise_embed = noise_feat.mean(dim=(-2, -1))
+
+        # Stream 3: ELA + 8x8 DCT Frequency Bands
+        dct_bands = self.dct_extractor(rgb)
+        freq_cat = torch.cat([ela, dct_bands], dim=1)
+        freq_feat = self.freq_enc(self.freq_stem(freq_cat))
+        freq_embed = freq_feat.mean(dim=(-2, -1))
+
+        # Cross-Modal Gated Classification
+        fused, gates = self.fusion([rgb_embed, noise_embed, freq_embed])
+        logits = self.classifier(fused)
+
+        # Spatial Localization Heatmap (interpolated to input size)
+        loc_input = torch.cat([noise_feat, freq_feat], dim=1)
+        loc_logits = self.localization_head(loc_input)
+        loc_map = torch.sigmoid(
+            F.interpolate(loc_logits, size=(h, w), mode='bilinear', align_corners=False)
+        )
+
+        return {
+            'logits': logits,
+            'localization_map': loc_map,
+            'modality_gates': gates,
+        }

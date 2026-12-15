@@ -1,34 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  Check,
-  Clock,
-  FileImage,
-  Loader2,
-  Lock,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-react';
-import {
   analyzeImageFile,
-  ApiError,
   deleteHistoryItem,
   fetchHistory,
+  isBackendUnavailableError,
 } from '../../api/client';
-import { analyzeImageInBrowser } from '../../utils/browserForensics';
 import type { AnalysisHistoryItem, AnalysisResponse, HealthStatus, User } from '../../types/analysis';
+import { analyzeImageInBrowser, createSyntheticSampleFile } from '../../utils/browserForensics';
 import { AnalysisReport } from './AnalysisReport';
 
 type DetectorWorkspaceProps = {
   user: User | null;
   health: HealthStatus | null;
-  onOpenAuth: () => void;
+  healthError: boolean;
 };
 
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 
-export function DetectorWorkspace({ user, health, onOpenAuth }: DetectorWorkspaceProps) {
+export function DetectorWorkspace({ user, health, healthError }: DetectorWorkspaceProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
@@ -37,48 +26,40 @@ export function DetectorWorkspace({ user, health, onOpenAuth }: DetectorWorkspac
   const [error, setError] = useState<string | null>(null);
   const [saveToHistory, setSaveToHistory] = useState(false);
   const [history, setHistory] = useState<AnalysisHistoryItem[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const previewUrlRef = useRef<string | null>(null);
-
-  const maxUploadBytes = health?.max_upload_bytes ?? DEFAULT_MAX_BYTES;
+  const abortRef = useRef<AbortController | null>(null);
+  const previewRef = useRef<string | null>(null);
+  const maxBytes = health?.max_upload_bytes ?? DEFAULT_MAX_BYTES;
 
   const loadHistory = useCallback(async () => {
-    if (!user) {
+    if (!user || healthError) {
       setHistory([]);
       return;
     }
-    setHistoryLoading(true);
     try {
-      const items = await fetchHistory();
-      setHistory(items);
+      setHistory(await fetchHistory());
     } catch {
-      // Silently ignore background history load errors if backend is offline.
-    } finally {
-      setHistoryLoading(false);
+      // Ignore if backend unavailable
     }
-  }, [user]);
+  }, [user, healthError]);
 
   useEffect(() => {
-    loadHistory();
+    void loadHistory();
   }, [loadHistory]);
 
   useEffect(() => {
     return () => {
-      abortControllerRef.current?.abort();
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current);
-      }
+      abortRef.current?.abort();
+      if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     };
   }, []);
 
   const clearSelection = useCallback(() => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (previewRef.current) {
+      URL.revokeObjectURL(previewRef.current);
+      previewRef.current = null;
     }
     setPreviewUrl(null);
     setSelectedFileName(null);
@@ -90,144 +71,96 @@ export function DetectorWorkspace({ user, health, onOpenAuth }: DetectorWorkspac
   const processFile = useCallback(
     async (file: File) => {
       if (!file.type.startsWith('image/')) {
-        setError('Please select a valid image file (JPEG, PNG, WebP, BMP, or TIFF).');
+        setError('Unsupported file type. Choose a JPEG, PNG, WebP, BMP, or TIFF image.');
+        return;
+      }
+      if (file.size > maxBytes) {
+        setError(`File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`);
         return;
       }
 
-      if (file.size > maxUploadBytes) {
-        setError(
-          `File "${file.name}" exceeds the ${Math.round(maxUploadBytes / (1024 * 1024))} MB limit.`,
-        );
-        return;
-      }
-
-      abortControllerRef.current?.abort();
+      abortRef.current?.abort();
       const controller = new AbortController();
-      abortControllerRef.current = controller;
+      abortRef.current = controller;
 
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current);
-      }
-      const objectUrl = URL.createObjectURL(file);
-      previewUrlRef.current = objectUrl;
+      if (previewRef.current) URL.revokeObjectURL(previewRef.current);
+      const url = URL.createObjectURL(file);
+      previewRef.current = url;
 
-      setPreviewUrl(objectUrl);
+      setPreviewUrl(url);
       setSelectedFileName(file.name);
       setResult(null);
       setError(null);
       setIsAnalyzing(true);
 
       try {
-        const analysis = await analyzeImageFile(file, {
+        if (healthError) {
+          const localRes = await analyzeImageInBrowser(file);
+          if (!controller.signal.aborted) setResult(localRes);
+          return;
+        }
+
+        const apiRes = await analyzeImageFile(file, {
           saveToHistory: Boolean(user && saveToHistory),
           signal: controller.signal,
         });
-        setResult(analysis);
-        if (analysis.persisted) {
-          void loadHistory();
-        }
+        setResult(apiRes);
+        if (apiRes.persisted) void loadHistory();
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
-        }
-        // When hosted statically (e.g. GitHub Pages) or backend is offline, fall back
-        // to real client-side Canvas ELA & block/noise forensics.
-        if (err instanceof ApiError && (err.status === 0 || err.status === 404)) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (isBackendUnavailableError(err)) {
           try {
-            const browserAnalysis = await analyzeImageInBrowser(file);
-            if (!controller.signal.aborted) {
-              setResult(browserAnalysis);
-            }
+            const localRes = await analyzeImageInBrowser(file);
+            if (!controller.signal.aborted) setResult(localRes);
           } catch (fallbackErr) {
-            setError(
-              fallbackErr instanceof Error
-                ? fallbackErr.message
-                : 'Unable to analyze image in browser.',
-            );
+            setError(fallbackErr instanceof Error ? fallbackErr.message : 'Browser analysis failed.');
           }
           return;
         }
-        if (err instanceof ApiError) {
-          setError(err.message);
-        } else {
-          setError('Unexpected error while analyzing image.');
-        }
+        setError(err instanceof Error ? err.message : 'Analysis failed.');
       } finally {
-        if (abortControllerRef.current === controller) {
-          setIsAnalyzing(false);
-        }
+        if (abortRef.current === controller) setIsAnalyzing(false);
       }
     },
-    [loadHistory, maxUploadBytes, saveToHistory, user],
+    [healthError, loadHistory, maxBytes, saveToHistory, user],
   );
 
-  const handleDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault();
-      setIsDragging(false);
-      const file = e.dataTransfer.files[0];
-      if (file) {
-        void processFile(file);
-      }
-    },
-    [processFile],
-  );
-
-  const handleFileInput = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (file) {
-        void processFile(file);
-      }
-    },
-    [processFile],
-  );
-
-  const handleDeleteHistory = async (id: number) => {
+  const runSample = async (kind: 'authentic' | 'spliced') => {
     try {
-      await deleteHistoryItem(id);
-      setHistory((prev) => prev.filter((item) => item.id !== id));
+      const sample = await createSyntheticSampleFile(kind);
+      void processFile(sample);
     } catch {
-      setError('Failed to delete history entry.');
+      setError('Could not generate synthetic sample.');
     }
   };
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
       <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight text-white">Forensic Image Analyzer</h1>
-          <p className="mt-1.5 text-sm text-slate-400">
-            Upload an image to inspect multi-scale ELA, 8×8 JPEG grid anomalies, noise variance, and CFA consistency.
+        <div className="max-w-2xl">
+          <h1 className="text-2xl font-medium tracking-tight text-[#202124] sm:text-3xl">
+            Image Manipulation & Residual Forensics
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[#5f6368]">
+            Inspect multi-scale Error Level Analysis, 8×8 JPEG block grid consistency, and local
+            noise residuals—paired with Tri-Stream PyTorch inference when trained weights are loaded.
           </p>
         </div>
 
-        <div className="flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2">
-          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-300">
+        {!healthError && user && (
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-[#3c4043]">
             <input
               type="checkbox"
-              checked={Boolean(user && saveToHistory)}
-              disabled={!user}
+              checked={saveToHistory}
               onChange={(e) => setSaveToHistory(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-violet-600 focus:ring-violet-500 disabled:opacity-40"
+              className="h-4 w-4 rounded border-[#dadce0] text-[#1a73e8]"
             />
             <span>Save to history</span>
           </label>
-          {!user && (
-            <button
-              type="button"
-              onClick={onOpenAuth}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-violet-400 hover:text-violet-300"
-            >
-              <Lock className="h-3 w-3" />
-              <span>Sign in</span>
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
-      {/* Upload Dropzone */}
+      {/* Minimal Upload Zone */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -237,63 +170,76 @@ export function DetectorWorkspace({ user, health, onOpenAuth }: DetectorWorkspac
           e.preventDefault();
           setIsDragging(false);
         }}
-        onDrop={handleDrop}
-        className={`relative rounded-2xl border-2 border-dashed p-8 text-center transition-all ${
-          isDragging
-            ? 'border-violet-400 bg-violet-500/10'
-            : 'border-slate-800 bg-slate-900/60 hover:border-slate-700'
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragging(false);
+          const f = e.dataTransfer.files[0];
+          if (f) void processFile(f);
+        }}
+        className={`rounded-lg border border-dashed p-8 text-center transition-colors ${
+          isDragging ? 'border-[#1a73e8] bg-[#e8f0fe]/40' : 'border-[#dadce0] bg-[#f8f9fa]'
         }`}
       >
         {previewUrl ? (
           <div className="space-y-4">
-            <div className="relative mx-auto max-w-md overflow-hidden rounded-xl border border-slate-800 bg-slate-950 p-2">
-              <img
-                src={previewUrl}
-                alt={selectedFileName || 'Selected image preview'}
-                className="mx-auto max-h-64 rounded-lg object-contain"
-              />
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-300">
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3 py-1.5 ring-1 ring-slate-800">
-                <FileImage className="h-3.5 w-3.5 text-violet-400" />
-                <span>{selectedFileName}</span>
-              </span>
+            <img
+              src={previewUrl}
+              alt={selectedFileName || 'Preview'}
+              className="mx-auto max-h-60 rounded border border-[#e8eaed] bg-white object-contain"
+            />
+            <div className="flex flex-wrap items-center justify-center gap-3 text-xs">
+              <span className="font-mono text-[#3c4043]">{selectedFileName}</span>
               <button
                 type="button"
                 onClick={clearSelection}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-300 transition-colors hover:border-slate-600 hover:text-white"
+                className="rounded border border-[#dadce0] bg-white px-3 py-1 font-medium text-[#3c4043] hover:bg-[#f1f3f4]"
               >
-                <X className="h-3.5 w-3.5" />
-                <span>{isAnalyzing ? 'Cancel' : 'Clear image'}</span>
+                {isAnalyzing ? 'Cancel' : 'Reset'}
               </button>
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-md space-y-4 py-4">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-700 bg-slate-950 text-violet-400">
-              <Upload className="h-6 w-6" />
+          <div className="space-y-4 py-2">
+            <p className="text-sm text-[#3c4043]">
+              Drag and drop an image file here, or select from disk
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <label
+                htmlFor="forensic-file-input"
+                className="cursor-pointer rounded bg-[#1a73e8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1557b0]"
+              >
+                Select image
+                <input
+                  id="forensic-file-input"
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void processFile(f);
+                  }}
+                  className="sr-only"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void runSample('authentic')}
+                className="rounded border border-[#dadce0] bg-white px-3.5 py-2 text-xs font-medium text-[#3c4043] hover:bg-[#f1f3f4]"
+              >
+                Sample: Authentic
+              </button>
+              <button
+                type="button"
+                onClick={() => void runSample('spliced')}
+                className="rounded border border-[#dadce0] bg-white px-3.5 py-2 text-xs font-medium text-[#3c4043] hover:bg-[#f1f3f4]"
+              >
+                Sample: Spliced
+              </button>
             </div>
-            <div>
-              <p className="text-sm font-medium text-slate-200">
-                Drag & drop an image here, or browse from disk
-              </p>
-              <p className="mt-1 text-xs text-slate-500">
-                Supports JPEG, PNG, WebP, BMP, TIFF up to {Math.round(maxUploadBytes / (1024 * 1024))} MB
-              </p>
-            </div>
-            <label
-              htmlFor="forensic-file-input"
-              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-600/25 transition-colors hover:bg-violet-500 focus-within:ring-2 focus-within:ring-violet-400"
-            >
-              <span>Choose Image</span>
-              <input
-                id="forensic-file-input"
-                type="file"
-                accept="image/*"
-                onChange={handleFileInput}
-                className="sr-only"
-              />
-            </label>
+            <p className="text-[11px] text-[#5f6368]">
+              JPEG, PNG, WebP, BMP, TIFF · Up to {Math.round(maxBytes / (1024 * 1024))} MB ·
+              Processed statelessly
+            </p>
           </div>
         )}
       </div>
@@ -301,120 +247,54 @@ export function DetectorWorkspace({ user, health, onOpenAuth }: DetectorWorkspac
       {error && (
         <div
           role="alert"
-          className="mt-6 flex items-start gap-3 rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-200"
+          className="mt-5 rounded border border-[#f6aea9] bg-[#fce8e6] px-4 py-3 text-xs text-[#c5221f]"
         >
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-400" />
-          <div>
-            <p className="font-semibold text-red-100">Analysis could not be completed</p>
-            <p className="mt-0.5 text-xs text-red-200/90">{error}</p>
-          </div>
+          {error}
         </div>
       )}
 
       {isAnalyzing && (
-        <div className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-          <div className="mb-4 flex items-center gap-2.5">
-            <Loader2 className="h-5 w-5 animate-spin text-violet-400" />
-            <h2 className="text-sm font-semibold text-white">Running Forensic Pipeline...</h2>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-4">
-            {[
-              'Image Validation & RGB Normalization',
-              'Multi-Scale ELA (Q90 & Q75)',
-              '8×8 Block, Noise & CFA Scan',
-              health?.cnn_available ? 'Dual-Stream CNN Inference' : 'Scoring & Heatmap Export',
-            ].map((stage) => (
-              <div
-                key={stage}
-                className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-300"
-              >
-                <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div className="h-full w-2/3 animate-pulse rounded-full bg-violet-500" />
-                </div>
-                <span>{stage}</span>
-              </div>
-            ))}
-          </div>
+        <div className="mt-5 rounded-lg border border-[#dadce0] bg-white px-5 py-4 text-xs text-[#5f6368]">
+          Computing multi-scale ELA residuals and block-grid statistics...
         </div>
       )}
 
       {result && !isAnalyzing && previewUrl && (
-        <div className="mt-8">
+        <div className="mt-6">
           <AnalysisReport result={result} previewUrl={previewUrl} />
         </div>
       )}
 
-      {user && (
-        <section className="mt-12 rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-          <div className="mb-4 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Clock className="h-4 w-4 text-cyan-400" />
-              <h2 className="text-base font-semibold text-white">Saved Analysis History</h2>
-            </div>
-            {historyLoading && <Loader2 className="h-4 w-4 animate-spin text-slate-400" />}
+      {!healthError && user && history.length > 0 && (
+        <section className="mt-10 rounded-lg border border-[#dadce0] bg-white">
+          <div className="border-b border-[#e8eaed] bg-[#f8f9fa] px-5 py-3 text-xs font-medium uppercase tracking-wider text-[#5f6368]">
+            Saved Analyses
           </div>
-
-          {history.length === 0 ? (
-            <p className="text-sm text-slate-400">
-              No saved analyses yet. Enable <strong className="text-slate-200">Save to history</strong>{' '}
-              above before uploading an image to keep a record.
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-800/80">
-              {history.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex flex-col justify-between gap-3 py-3.5 sm:flex-row sm:items-center"
-                >
-                  <div className="flex items-center gap-3">
-                    {item.image_url ? (
-                      <img
-                        src={item.image_url}
-                        alt={item.filename || 'Saved analysis thumbnail'}
-                        className="h-12 w-12 rounded-lg border border-slate-800 object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 text-slate-500">
-                        <FileImage className="h-5 w-5" />
-                      </div>
-                    )}
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-white">
-                          {item.filename || `Analysis #${item.id}`}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                            item.is_forged
-                              ? 'bg-red-500/15 text-red-300'
-                              : 'bg-emerald-500/15 text-emerald-300'
-                          }`}
-                        >
-                          {!item.is_forged && <Check className="h-3 w-3" />}
-                          {item.is_forged ? 'Forged' : 'Authentic'} ({item.confidence.toFixed(1)}%)
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-400">
-                        {item.image_width}×{item.image_height} {item.image_format} • ELA{' '}
-                        {item.ela_score.toFixed(1)} • Block {item.block_score.toFixed(1)} •{' '}
-                        {new Date(item.created_at).toLocaleString()}
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteHistory(item.id)}
-                    aria-label={`Delete analysis ${item.id}`}
-                    className="inline-flex items-center gap-1 self-start rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-400 transition-colors hover:border-red-500/40 hover:text-red-300 sm:self-auto"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Delete</span>
-                  </button>
+          <div className="divide-y divide-[#e8eaed]">
+            {history.map((item) => (
+              <div key={item.id} className="flex items-center justify-between px-5 py-3 text-xs">
+                <div>
+                  <span className="font-medium text-[#202124]">
+                    {item.filename || `Analysis #${item.id}`}
+                  </span>
+                  <span className="ml-2 font-mono text-[#5f6368]">
+                    {item.is_forged ? 'Forged' : 'Authentic'} ({item.confidence.toFixed(1)}%)
+                  </span>
                 </div>
-              ))}
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    void deleteHistoryItem(item.id).then(() =>
+                      setHistory((p) => p.filter((x) => x.id !== item.id)),
+                    )
+                  }
+                  className="text-[#5f6368] hover:text-[#c5221f]"
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
+          </div>
         </section>
       )}
     </div>

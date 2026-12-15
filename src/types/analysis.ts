@@ -1,4 +1,4 @@
-export type Page = 'home' | 'detect' | 'about';
+export type Page = 'detect' | 'about';
 
 export interface User {
   id: number;
@@ -9,7 +9,7 @@ export interface User {
 export interface HealthStatus {
   status: string;
   cnn_available: boolean;
-  dual_stream: boolean;
+  tri_stream: boolean;
   model_version: string;
   analysis_mode: 'trained_cnn+forensics' | 'forensics_heuristic';
   max_upload_bytes: number;
@@ -48,6 +48,12 @@ export interface AnalysisResponse {
   model_version: string;
   cnn_available: boolean;
   cnn_score: number | null;
+  localization_map_uri: string | null;
+  modality_gates: {
+    semantic_rgb: number;
+    noise_srm_bayar: number;
+    frequency_ela_dct: number;
+  } | null;
   image_metadata: {
     width: number;
     height: number;

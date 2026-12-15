@@ -24,7 +24,7 @@ class HealthCheckView(APIView):
         return Response({
             'status': 'ok',
             'cnn_available': detector.has_trained_model,
-            'dual_stream': detector.is_dual_stream,
+            'tri_stream': detector.is_tri_stream,
             'model_version': detector.model_version,
             'analysis_mode': 'trained_cnn+forensics' if detector.has_trained_model else 'forensics_heuristic',
             'max_upload_bytes': getattr(settings, 'MAX_UPLOAD_SIZE_BYTES', 10 * 1024 * 1024),

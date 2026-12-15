@@ -42,10 +42,13 @@ jobs:
           cache: 'pip'
           cache-dependency-path: backend/requirements.txt
 
-      - name: Install backend core dependencies
-        run: pip install -r backend/requirements.txt
+      - name: Install backend & PyTorch CPU dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install scikit-learn matplotlib tqdm
 
-      - name: Run Django checks and tests
+      - name: Run Django checks and PyTorch test suite
         working-directory: backend
         run: |
           python manage.py check

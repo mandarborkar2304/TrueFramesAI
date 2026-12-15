@@ -17,6 +17,13 @@ export class ApiError extends Error {
   }
 }
 
+export function isBackendUnavailableError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.status === 0 || err.status === 404 || err.status === 405 || err.status >= 502)
+  );
+}
+
 function getCookie(name: string): string | null {
   const cookies = document.cookie ? document.cookie.split('; ') : [];
   for (const cookie of cookies) {
@@ -31,7 +38,10 @@ function getCookie(name: string): string | null {
 async function ensureCsrfToken(): Promise<string> {
   let token = getCookie('csrftoken');
   if (!token) {
-    await fetch(`${API_BASE}/auth/csrf/`, { credentials: 'include' });
+    const res = await fetch(`${API_BASE}/auth/csrf/`, { credentials: 'include' });
+    if (!res.ok) {
+      throw new ApiError('Backend API unavailable.', res.status);
+    }
     token = getCookie('csrftoken');
   }
   return token || '';
@@ -73,10 +83,7 @@ async function requestJson<T>(
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
-    throw new ApiError(
-      'Unable to reach the TrueFrame backend API. Ensure the Django server is running on port 8000.',
-      0,
-    );
+    throw new ApiError('Backend API unreachable.', 0);
   }
 
   const contentType = response.headers.get('content-type') || '';

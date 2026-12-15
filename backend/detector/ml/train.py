@@ -1,186 +1,102 @@
 """
-Two-Phase Dual-Stream Training Pipeline for TrueFrame AI.
+Two-Phase Mixed-Precision PyTorch Trainer for TrueFrameNet.
 
 Usage (from backend/):
     python -m detector.ml.train --authentic-dir path/to/CASIA/Au --tampered-dir path/to/CASIA/Tp
 """
 
 import argparse
-import io
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+import torch
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from detector.ml.architecture import (  # noqa: E402
-    BackboneName,
-    build_dual_stream_model,
-    unfreeze_backbone_for_finetuning,
-)
+from detector.ml.architecture import BackboneName, TrueFrameNet  # noqa: E402
+from detector.ml.dataset import build_dataloaders  # noqa: E402
 from detector.ml.detector import DEFAULT_METADATA_PATH, DEFAULT_MODEL_PATH  # noqa: E402
-
-VALID_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp'}
-
-
-def _compute_ela_tensor_from_path(path_bytes: bytes, target_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    """Load RGB and compute scaled JPEG Q90 ELA map synchronously inside tf.py_function."""
-    path = Path(path_bytes.decode('utf-8'))
-    with Image.open(path) as img:
-        rgb = img.convert('RGB').resize(target_size, Image.Resampling.BILINEAR)
-    rgb_arr = np.asarray(rgb, dtype=np.int16)
-
-    buf = io.BytesIO()
-    rgb.save(buf, format='JPEG', quality=90)
-    buf.seek(0)
-    with Image.open(buf) as resaved:
-        resaved_arr = np.asarray(resaved.convert('RGB'), dtype=np.int16)
-
-    diff = np.abs(rgb_arr - resaved_arr).astype(np.float32) * (12.0 / 255.0)
-    rgb_norm = (rgb_arr.astype(np.float32)) / 255.0
-    ela_norm = np.clip(diff, 0.0, 1.0)
-    return rgb_norm, ela_norm
+from detector.ml.evaluate import evaluate_predictions, save_evaluation_figure  # noqa: E402
+from detector.ml.losses import HybridForensicLoss, TemperatureScaler  # noqa: E402
 
 
-def build_dual_stream_datasets(
-    authentic_dir: str | Path,
-    tampered_dir: str | Path,
-    image_size: tuple[int, int] = (224, 224),
-    batch_size: int = 32,
-    validation_split: float = 0.2,
-):
-    """Stream (rgb, ela) image pairs from disk without materializing the full dataset in RAM."""
-    import tensorflow as tf
-    from sklearn.model_selection import train_test_split
-    from sklearn.utils.class_weight import compute_class_weight
-
-    auth_paths = [str(p) for p in Path(authentic_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS]
-    tamp_paths = [str(p) for p in Path(tampered_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS]
-
-    if not auth_paths or not tamp_paths:
-        raise ValueError('Both authentic_dir and tampered_dir must contain supported image files.')
-
-    all_paths = auth_paths + tamp_paths
-    all_labels = [0] * len(auth_paths) + [1] * len(tamp_paths)
-
-    train_paths, val_paths, train_labels, val_labels = train_test_split(
-        all_paths,
-        all_labels,
-        test_size=validation_split,
-        random_state=42,
-        stratify=all_labels,
-    )
-
-    weights_arr = compute_class_weight(
-        class_weight='balanced',
-        classes=np.array([0, 1]),
-        y=np.array(train_labels),
-    )
-    class_weights = {0: float(weights_arr[0]), 1: float(weights_arr[1])}
-
-    def _load_sample(path_tensor, label_tensor, augment: bool):
-        rgb, ela = tf.py_function(
-            func=lambda p: _compute_ela_tensor_from_path(p.numpy(), image_size),
-            inp=[path_tensor],
-            Tout=[tf.float32, tf.float32],
-        )
-        rgb.set_shape((*image_size, 3))
-        ela.set_shape((*image_size, 3))
-
-        if augment:
-            if tf.random.uniform(()) > 0.5:
-                rgb = tf.image.flip_left_flip(rgb) if hasattr(tf.image, 'flip_left_flip') else tf.image.flip_left_right(rgb)
-                ela = tf.image.flip_left_right(ela)
-        return (rgb, ela), tf.cast(label_tensor, tf.float32)
-
-    train_ds = (
-        tf.data.Dataset.from_tensor_slices((train_paths, train_labels))
-        .shuffle(min(len(train_paths), 2048), seed=42)
-        .map(lambda p, y: _load_sample(p, y, augment=True), num_parallel_calls=tf.data.AUTOTUNE)
-        .batch(batch_size)
-        .prefetch(tf.data.AUTOTUNE)
-    )
-
-    val_ds = (
-        tf.data.Dataset.from_tensor_slices((val_paths, val_labels))
-        .map(lambda p, y: _load_sample(p, y, augment=False), num_parallel_calls=tf.data.AUTOTUNE)
-        .batch(batch_size)
-        .prefetch(tf.data.AUTOTUNE)
-    )
-
-    return train_ds, val_ds, val_labels, class_weights
+def _collect_validation_logits(
+    model: TrueFrameNet,
+    loader,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    model.eval()
+    all_logits = []
+    all_labels = []
+    with torch.inference_mode():
+        for rgb, ela, labels, _, _ in loader:
+            rgb = rgb.to(device, non_blocking=True)
+            ela = ela.to(device, non_blocking=True)
+            out = model(rgb, ela)
+            all_logits.append(out['logits'].cpu())
+            all_labels.append(labels.cpu())
+    return torch.cat(all_logits, dim=0), torch.cat(all_labels, dim=0)
 
 
-def _find_optimal_threshold(y_true: np.ndarray, y_probs: np.ndarray) -> tuple[float, dict[str, float]]:
-    from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+def _train_epoch(
+    model: TrueFrameNet,
+    loader,
+    optimizer: torch.optim.Optimizer,
+    criterion: HybridForensicLoss,
+    scaler: torch.amp.GradScaler,
+    device: torch.device,
+    use_amp: bool,
+) -> float:
+    model.train()
+    running_loss = 0.0
+    total = 0
 
-    best_thresh = 0.5
-    best_f1 = -1.0
-    for thresh in np.linspace(0.25, 0.75, 51):
-        preds = (y_probs >= thresh).astype(int)
-        score = f1_score(y_true, preds, zero_division=0)
-        if score > best_f1:
-            best_f1 = float(score)
-            best_thresh = float(thresh)
+    for rgb, ela, labels, masks, has_mask in loader:
+        rgb = rgb.to(device, non_blocking=True)
+        ela = ela.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True) if has_mask.any() else None
 
-    final_preds = (y_probs >= best_thresh).astype(int)
-    metrics = {
-        'val_auc': round(float(roc_auc_score(y_true, y_probs)), 4),
-        'val_f1': round(best_f1, 4),
-        'val_precision': round(float(precision_score(y_true, final_preds, zero_division=0)), 4),
-        'val_recall': round(float(recall_score(y_true, final_preds, zero_division=0)), 4),
-    }
-    return round(best_thresh, 3), metrics
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            outputs = model(rgb, ela)
+            loss = criterion(outputs, labels, masks=masks)
 
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        scaler.step(optimizer)
+        scaler.update()
 
-def _save_training_plot(history_1, history_2, output_path: Path) -> None:
-    import matplotlib.pyplot as plt
+        bs = rgb.size(0)
+        running_loss += float(loss.item()) * bs
+        total += bs
 
-    acc = history_1.history.get('accuracy', []) + history_2.history.get('accuracy', [])
-    val_acc = history_1.history.get('val_accuracy', []) + history_2.history.get('val_accuracy', [])
-    loss = history_1.history.get('loss', []) + history_2.history.get('loss', [])
-    val_loss = history_1.history.get('val_loss', []) + history_2.history.get('val_loss', [])
-
-    plt.figure(figsize=(12, 4))
-    plt.subplot(1, 2, 1)
-    plt.plot(acc, label='Train Acc')
-    plt.plot(val_acc, label='Val Acc')
-    plt.axvline(len(history_1.history.get('accuracy', [])) - 1, color='gray', linestyle='--', label='Fine-tune start')
-    plt.title('Dual-Stream Accuracy')
-    plt.legend()
-
-    plt.subplot(1, 2, 2)
-    plt.plot(loss, label='Train Loss')
-    plt.plot(val_loss, label='Val Loss')
-    plt.axvline(len(history_1.history.get('loss', [])) - 1, color='gray', linestyle='--', label='Fine-tune start')
-    plt.title('Dual-Stream Loss')
-    plt.legend()
-
-    plt.tight_layout()
-    plt.savefig(str(output_path))
-    plt.close()
+    return running_loss / max(1, total)
 
 
 def train_pipeline(
     authentic_dir: str,
     tampered_dir: str,
-    backbone: BackboneName = 'efficientnet_b0',
+    masks_dir: str | None = None,
+    backbone: BackboneName = 'resnet50',
     warmup_epochs: int = 8,
     finetune_epochs: int = 12,
     batch_size: int = 32,
     output_path: str | Path = DEFAULT_MODEL_PATH,
 ) -> None:
-    import tensorflow as tf
-
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    use_amp = device.type == 'cuda'
     image_size = (224, 224)
-    train_ds, val_ds, val_labels, class_weights = build_dual_stream_datasets(
-        authentic_dir,
-        tampered_dir,
+
+    train_loader, val_loader, _ = build_dataloaders(
+        authentic_dir=authentic_dir,
+        tampered_dir=tampered_dir,
+        masks_dir=masks_dir,
         image_size=image_size,
         batch_size=batch_size,
     )
@@ -188,80 +104,102 @@ def train_pipeline(
     save_target = Path(output_path)
     save_target.parent.mkdir(parents=True, exist_ok=True)
 
-    model = build_dual_stream_model(
-        input_shape=(*image_size, 3),
-        backbone_name=backbone,
-        learning_rate=1e-3,
+    model = TrueFrameNet(backbone_name=backbone, pretrained=True).to(device)
+    criterion = HybridForensicLoss(focal_gamma=2.0, label_smoothing=0.05)
+    amp_scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+
+    best_auc = -1.0
+    best_state = None
+
+    # --- Phase 1: Frozen semantic backbone warmup ---
+    model.freeze_backbone()
+    opt_p1 = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=1e-3,
+        weight_decay=1e-4,
     )
+    sched_p1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p1, T_max=max(1, warmup_epochs))
 
-    callbacks_phase1 = [
-        tf.keras.callbacks.EarlyStopping(monitor='val_auc', mode='max', patience=3, restore_best_weights=True),
-        tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=2),
-    ]
-    print(f'Phase 1: Warmup training ({backbone} frozen) for up to {warmup_epochs} epochs...')
-    h1 = model.fit(
-        train_ds,
-        validation_data=val_ds,
-        epochs=warmup_epochs,
-        class_weight=class_weights,
-        callbacks=callbacks_phase1,
+    print(f'Phase 1: Warmup training on {device} ({backbone} frozen) for {warmup_epochs} epochs...')
+    for epoch in range(1, warmup_epochs + 1):
+        tr_loss = _train_epoch(model, train_loader, opt_p1, criterion, amp_scaler, device, use_amp)
+        sched_p1.step()
+        v_logits, v_labels = _collect_validation_logits(model, val_loader, device)
+        v_probs = torch.sigmoid(v_logits).numpy().ravel()
+        metrics = evaluate_predictions(v_labels.numpy(), v_probs)
+        print(f'[P1 {epoch}/{warmup_epochs}] loss={tr_loss:.4f} val_auc={metrics["roc_auc"]:.4f} f1={metrics["f1"]:.4f}')
+        if metrics['roc_auc'] > best_auc:
+            best_auc = metrics['roc_auc']
+            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+
+    # --- Phase 2: Fine-tune top semantic layers ---
+    model.unfreeze_backbone_top(num_modules=2)
+    opt_p2 = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=2e-5,
+        weight_decay=1e-4,
     )
+    sched_p2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p2, T_max=max(1, finetune_epochs))
 
-    unfreeze_backbone_for_finetuning(model, unfreeze_last_n=30, learning_rate=1e-5)
-    callbacks_phase2 = [
-        tf.keras.callbacks.EarlyStopping(monitor='val_auc', mode='max', patience=4, restore_best_weights=True),
-        tf.keras.callbacks.ModelCheckpoint(
-            filepath=str(save_target),
-            monitor='val_auc',
-            mode='max',
-            save_best_only=True,
-        ),
-        tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=2),
-    ]
-    print(f'Phase 2: Fine-tuning top layers for up to {finetune_epochs} epochs...')
-    h2 = model.fit(
-        train_ds,
-        validation_data=val_ds,
-        epochs=finetune_epochs,
-        class_weight=class_weights,
-        callbacks=callbacks_phase2,
+    print(f'Phase 2: Fine-tuning top semantic blocks for {finetune_epochs} epochs...')
+    for epoch in range(1, finetune_epochs + 1):
+        tr_loss = _train_epoch(model, train_loader, opt_p2, criterion, amp_scaler, device, use_amp)
+        sched_p2.step()
+        v_logits, v_labels = _collect_validation_logits(model, val_loader, device)
+        v_probs = torch.sigmoid(v_logits).numpy().ravel()
+        metrics = evaluate_predictions(v_labels.numpy(), v_probs)
+        print(f'[P2 {epoch}/{finetune_epochs}] loss={tr_loss:.4f} val_auc={metrics["roc_auc"]:.4f} f1={metrics["f1"]:.4f}')
+        if metrics['roc_auc'] > best_auc:
+            best_auc = metrics['roc_auc']
+            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # --- Post-hoc Temperature Calibration ---
+    v_logits, v_labels = _collect_validation_logits(model, val_loader, device)
+    temp_scaler = TemperatureScaler(initial_temperature=1.0)
+    fitted_temp = temp_scaler.fit(v_logits, v_labels)
+    calibrated_probs = torch.sigmoid(temp_scaler(v_logits)).detach().numpy().ravel()
+    final_metrics = evaluate_predictions(v_labels.numpy(), calibrated_probs)
+
+    torch.save(
+        {
+            'state_dict': model.state_dict(),
+            'backbone_name': backbone,
+            'input_size': list(image_size),
+            'temperature': fitted_temp,
+        },
+        str(save_target),
     )
-
-    model.save(str(save_target))
-
-    val_probs = model.predict(val_ds, verbose=0).ravel()
-    optimal_threshold, eval_metrics = _find_optimal_threshold(np.array(val_labels), val_probs)
 
     metadata = {
-        'model_version': f'dual-stream-{backbone}-v1',
+        'model_version': f'trueframenet-pytorch-{backbone}-v1',
+        'framework': 'pytorch',
         'backbone': backbone,
-        'dual_stream': True,
+        'tri_stream': True,
         'input_size': list(image_size),
-        'optimal_threshold': optimal_threshold,
-        'temperature': 1.0,
-        'metrics': eval_metrics,
+        'optimal_threshold': final_metrics['optimal_threshold'],
+        'temperature': round(fitted_temp, 4),
+        'metrics': final_metrics,
     }
     metadata_path = save_target.with_name(DEFAULT_METADATA_PATH.name)
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-    _save_training_plot(h1, h2, save_target.parent / 'training_history.png')
+    save_evaluation_figure(v_labels.numpy(), calibrated_probs, save_target.parent / 'evaluation_curves.png')
 
-    print('Training complete:', json.dumps(metadata, indent=2))
+    print('Training & calibration complete:', json.dumps(metadata, indent=2))
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description='Train TrueFrame AI Dual-Stream Forgery Detector.')
+    parser = argparse.ArgumentParser(description='Train TrueFrameNet Tri-Stream PyTorch Forgery Detector.')
     parser.add_argument('--authentic-dir', required=True, help='Directory of authentic images.')
     parser.add_argument('--tampered-dir', required=True, help='Directory of tampered images.')
-    parser.add_argument(
-        '--backbone',
-        choices=['efficientnet_b0', 'resnet50v2'],
-        default='efficientnet_b0',
-        help='Pretrained RGB backbone architecture.',
-    )
-    parser.add_argument('--warmup-epochs', type=int, default=8, help='Frozen backbone warmup epochs.')
-    parser.add_argument('--finetune-epochs', type=int, default=12, help='Fine-tuning epochs.')
-    parser.add_argument('--batch-size', type=int, default=32, help='Batch size.')
-    parser.add_argument('--output', default=str(DEFAULT_MODEL_PATH), help='Output .keras file path.')
+    parser.add_argument('--masks-dir', default=None, help='Optional directory of *_gt.png tampering masks.')
+    parser.add_argument('--backbone', choices=['resnet50', 'efficientnet_b0'], default='resnet50')
+    parser.add_argument('--warmup-epochs', type=int, default=8)
+    parser.add_argument('--finetune-epochs', type=int, default=12)
+    parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--output', default=str(DEFAULT_MODEL_PATH))
     return parser.parse_args()
 
 
@@ -270,6 +208,7 @@ if __name__ == '__main__':
     train_pipeline(
         authentic_dir=args.authentic_dir,
         tampered_dir=args.tampered_dir,
+        masks_dir=args.masks_dir,
         backbone=args.backbone,
         warmup_epochs=args.warmup_epochs,
         finetune_epochs=args.finetune_epochs,
