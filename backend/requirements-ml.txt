@@ -1,0 +1,6 @@
+# Optional deep learning training & dual-stream CNN inference (Python 3.10 - 3.12 recommended)
+-r requirements.txt
+tensorflow>=2.15
+scikit-learn>=1.4
+matplotlib>=3.8
+tqdm>=4.66

@@ -12,6 +12,18 @@ dist
 dist-ssr
 *.local
 
+# Python / Django
+__pycache__/
+*.py[cod]
+*.sqlite3
+.env
+.venv/
+backend/.venv/
+backend/media/
+backend/staticfiles/
+*.h5
+*.keras
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
