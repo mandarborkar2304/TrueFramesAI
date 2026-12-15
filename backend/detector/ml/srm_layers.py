@@ -188,7 +188,7 @@ class DCTFrequencyExtractor(nn.Module):
 
         # Reshape into (B, nh, nw, bs, bs) blocks and apply 2D DCT: T @ block @ T^T
         blocks = lum.view(b, 1, nh, bs, nw, bs).permute(0, 2, 4, 3, 5, 1).squeeze(-1)
-        dct_coeffs = torch.einsum('ij,bhwjk,lk->bhwil', self.dct_mat, blocks, self.dct_mat)
+        dct_coeffs = torch.matmul(torch.matmul(self.dct_mat, blocks), self.dct_mat.t())
         energy = torch.log1p(dct_coeffs.abs())
 
         bands = []

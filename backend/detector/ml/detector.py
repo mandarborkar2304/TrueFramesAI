@@ -98,13 +98,9 @@ class ForgeryDetector:
 
     @staticmethod
     def _resolve_model_path(model_path: str | Path | None) -> Path | None:
-        if model_path:
-            candidate = Path(model_path)
-            if candidate.exists():
-                return candidate
-        if DEFAULT_MODEL_PATH.exists():
-            return DEFAULT_MODEL_PATH
-        return Path(model_path) if model_path else DEFAULT_MODEL_PATH
+        if model_path is not None and str(model_path).strip():
+            return Path(model_path)
+        return DEFAULT_MODEL_PATH
 
     def _resolve_metadata_path(self) -> Path:
         if self.model_path is not None:

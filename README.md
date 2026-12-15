@@ -1,17 +1,28 @@
 # TrueFrame
 
-TrueFrame is an image forensics and manipulation detection research project powered by a **PyTorch Tri-Stream Neural Architecture (`TrueFrameNet`)**, **NumPy/Pillow signal-level forensics**, a **Django REST Framework** API, and a minimal **React + TypeScript** workbench.
+TrueFrame is an **ML-first digital image forensics and manipulation detection system** centered on **`TrueFrameNet`**—a tri-stream PyTorch neural network trained and calibrated on the **CASIA v2.0** tampering dataset (Authentic, Splicing, and Copy-Move manipulations with pixel-level ground-truth masks).
 
-## Architecture Highlights
+The trained model runs natively on the Django/PyTorch backend (`backend/detector/trained_model.pt`) and is exported as a self-contained ONNX graph (`public/models/trueframenet.onnx`) so live browser deployments (GitHub Pages) execute the exact same 2× Test-Time Augmentation neural inference directly via WebAssembly.
 
-- **Tri-Stream PyTorch Network (`backend/detector/ml/architecture.py`)**:
-  - **Semantic Stream**: `ResNet50` / `EfficientNet-B0` (`torchvision`) with dual Global Avg + Max pooling and two-phase fine-tuning.
-  - **Noise Residual Stream**: 9 fixed **SRM (`SRMConv2d`)** high-pass filters with TLU truncation + **Bayar Constrained Convolutions (`BayarConv2d`)** + **CBAM** channel-spatial attention.
-  - **Frequency & Compression Stream**: Exact 8×8 **2D-DCT Spectral Extractor (`DCTFrequencyExtractor`)** + Multi-Scale **ELA** residual map + **CBAM**.
-  - **Cross-Modal Gated Fusion & Spatial Localization**: Learned softmax modality gates, auxiliary pixel-level tampering localization heatmap, **2× Test-Time Augmentation (TTA)**, and post-hoc **Temperature Scaling** (`L-BFGS`).
-- **Signal-Level Forensic Engine (`backend/detector/ml/forensics.py`)**:
-  - Multi-scale JPEG (`Q=90` & `Q=75`) Error Level Analysis, 8×8 macroblock grid dispersion, 4×4 patch Laplacian noise variance, and RGB cross-channel CFA correlation.
-- **Minimal Research Workbench**: Clean light interface with interactive Side-by-Side / ELA / Localization inspection, synthetic authentic vs. spliced sample generators, and seamless client-side Canvas ELA fallback on static hosts (GitHub Pages).
+## Measured CASIA v2.0 Benchmarks
+
+Trained on balanced CASIA v2.0 (`800` train / `200` validation with ground-truth masks) and evaluated on **600 untouched held-out CASIA v2.0 test images** (`300` authentic, `300` tampered):
+
+| Metric | Validation (`n=200`) | Held-Out Test (`n=600`) |
+| --- | --- | --- |
+| **ROC-AUC** | `0.9061` | **`0.9189`** |
+| **PR-AUC** | `0.9062` | **`0.9365`** |
+| **F1 Score** | `0.8416` | **`0.8748`** |
+| **Precision / Recall** | `83.3% / 85.0%` | **`90.1% / 85.0%`** |
+| **Calibrated ECE** | `0.1213` | **`0.0938`** |
+| **Confusion Matrix** | `[[83, 17], [15, 85]]` | `[[272, 28], [45, 255]]` |
+
+## Tri-Stream PyTorch Architecture (`backend/detector/ml/`)
+
+1. **Stream 1 — Semantic RGB (`EfficientNet-B0` / `ResNet50`)**: Dual Global Avg + Max pooling with two-phase fine-tuning (frozen warmup -> top-stage fine-tuning with frozen BatchNorm).
+2. **Stream 2 — Manipulation Noise Residuals (`SRMConv2d` + `BayarConv2d` + `CBAM`)**: 9 fixed Steganalysis Rich Model high-pass filters with TLU truncation paired with Bayar constrained prediction-error kernels ($w_{0,0}=-1$, $\sum_{i,j\neq(0,0)} w_{i,j}=1$).
+3. **Stream 3 — Compression & Spectral Frequency (`DCTFrequencyExtractor` + Multi-Scale ELA + `CBAM`)**: Orthonormal 8×8 2D-DCT energy bands (DC, low, mid, high) combined with JPEG Q90/Q75 Error Level Analysis residuals.
+4. **Fusion, Calibration & Localization**: `CrossModalGatedFusion` (softmax modality reliability gates), auxiliary spatial tampering localization decoder, `HybridForensicLoss` (Focal-BCE + Dice/BCE), and post-hoc `TemperatureScaler` (`L-BFGS`).
 
 ## Documentation
 
@@ -21,7 +32,7 @@ TrueFrame is an image forensics and manipulation detection research project powe
 
 ## Quick Start
 
-### 1. Backend & PyTorch Suite
+### 1. Backend & PyTorch Training / Testing
 
 ```powershell
 cd backend
@@ -34,14 +45,16 @@ python manage.py test detector -v 2
 python manage.py runserver
 ```
 
-### 2. Train `TrueFrameNet` (CASIA Dataset)
+**Prepare CASIA v2.0, Train, and Export ONNX**:
 
 ```powershell
 cd backend
-python -m detector.ml.train --authentic-dir path\to\CASIA\Au --tampered-dir path\to\CASIA\Tp --backbone resnet50
+python -m detector.ml.prepare_casia --out-dir ..\casia2_data --max-per-class 800
+python -m detector.ml.train --authentic-dir ..\casia2_data\Au --tampered-dir ..\casia2_data\Tp --masks-dir ..\casia2_data\Gt --backbone efficientnet_b0
+python -m detector.ml.export_onnx --checkpoint detector\trained_model.pt --output ..\public\models\trueframenet.onnx
 ```
 
-### 3. Frontend
+### 2. Frontend Workbench
 
 ```powershell
 npm ci

@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import type { HealthStatus, Page, User } from '../../types/analysis';
+import { getOnnxBundle } from '../../utils/onnxInference';
 
 type HeaderProps = {
   user: User | null;
@@ -19,11 +21,38 @@ export function Header({
   onOpenAuth,
   onLogout,
 }: HeaderProps) {
+  const [onnxReady, setOnnxReady] = useState(false);
+
+  useEffect(() => {
+    if (!healthError) return;
+    void getOnnxBundle().then((bundle) => {
+      if (bundle) setOnnxReady(true);
+    });
+  }, [healthError]);
+
+  const statusText = healthError
+    ? onnxReady
+      ? 'PyTorch ONNX Web'
+      : 'Browser Forensics'
+    : health?.cnn_available
+    ? 'PyTorch TrueFrameNet'
+    : health
+    ? 'Backend Forensics'
+    : 'Connecting';
+
+  const dotColor = healthError
+    ? onnxReady
+      ? 'bg-[#137333]'
+      : 'bg-[#1a73e8]'
+    : health
+    ? 'bg-[#137333]'
+    : 'bg-[#dadce0]';
+
   return (
     <header className="border-b border-[#e8eaed] bg-white">
       <nav
         aria-label="Primary"
-        className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4 sm:px-6"
+        className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6"
       >
         <div className="flex items-center gap-6">
           <button
@@ -65,18 +94,8 @@ export function Header({
 
         <div className="flex items-center gap-3 text-xs">
           <span className="hidden items-center gap-1.5 text-[#5f6368] sm:inline-flex">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                healthError ? 'bg-[#1a73e8]' : health ? 'bg-[#137333]' : 'bg-[#dadce0]'
-              }`}
-            />
-            {healthError
-              ? 'Browser Forensics'
-              : health?.cnn_available
-              ? 'PyTorch TrueFrameNet'
-              : health
-              ? 'Backend Forensics'
-              : 'Connecting'}
+            <span className={`h-2 w-2 rounded-full transition-colors ${dotColor}`} />
+            {statusText}
           </span>
 
           {!healthError &&

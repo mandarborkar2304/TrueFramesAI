@@ -92,13 +92,22 @@ def build_dataloaders(
     image_size: tuple[int, int] = (224, 224),
     batch_size: int = 32,
     val_split: float = 0.2,
-    num_workers: int = 2,
+    num_workers: int = 0,
+    max_per_class: int | None = None,
 ) -> tuple[DataLoader, DataLoader, list[int]]:
     """Create stratified train/val DataLoaders with class-balanced sampling."""
     from sklearn.model_selection import train_test_split
 
-    auth_files = [p for p in Path(authentic_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS]
-    tamp_files = [p for p in Path(tampered_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS]
+    auth_files = sorted(
+        p for p in Path(authentic_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS
+    )
+    tamp_files = sorted(
+        p for p in Path(tampered_dir).iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS
+    )
+
+    if max_per_class is not None:
+        auth_files = auth_files[:max_per_class]
+        tamp_files = tamp_files[:max_per_class]
 
     if not auth_files or not tamp_files:
         raise ValueError('Both authentic_dir and tampered_dir must contain at least one image.')

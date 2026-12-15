@@ -83,10 +83,12 @@ def train_pipeline(
     authentic_dir: str,
     tampered_dir: str,
     masks_dir: str | None = None,
-    backbone: BackboneName = 'resnet50',
+    backbone: BackboneName = 'efficientnet_b0',
     warmup_epochs: int = 8,
     finetune_epochs: int = 12,
     batch_size: int = 32,
+    num_workers: int = 0,
+    max_per_class: int | None = None,
     output_path: str | Path = DEFAULT_MODEL_PATH,
 ) -> None:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -99,6 +101,8 @@ def train_pipeline(
         masks_dir=masks_dir,
         image_size=image_size,
         batch_size=batch_size,
+        num_workers=num_workers,
+        max_per_class=max_per_class,
     )
 
     save_target = Path(output_path)
@@ -195,10 +199,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--authentic-dir', required=True, help='Directory of authentic images.')
     parser.add_argument('--tampered-dir', required=True, help='Directory of tampered images.')
     parser.add_argument('--masks-dir', default=None, help='Optional directory of *_gt.png tampering masks.')
-    parser.add_argument('--backbone', choices=['resnet50', 'efficientnet_b0'], default='resnet50')
+    parser.add_argument('--backbone', choices=['resnet50', 'efficientnet_b0'], default='efficientnet_b0')
     parser.add_argument('--warmup-epochs', type=int, default=8)
     parser.add_argument('--finetune-epochs', type=int, default=12)
     parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--num-workers', type=int, default=0)
+    parser.add_argument('--max-per-class', type=int, default=None)
     parser.add_argument('--output', default=str(DEFAULT_MODEL_PATH))
     return parser.parse_args()
 
@@ -213,5 +219,7 @@ if __name__ == '__main__':
         warmup_epochs=args.warmup_epochs,
         finetune_epochs=args.finetune_epochs,
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        max_per_class=args.max_per_class,
         output_path=args.output,
     )

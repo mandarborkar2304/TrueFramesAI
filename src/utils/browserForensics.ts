@@ -1,4 +1,5 @@
 import type { AnalysisResponse } from '../types/analysis';
+import { runOnnxTrueFrameNet } from './onnxInference';
 
 function loadImageElement(file: File): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -50,7 +51,6 @@ export async function createSyntheticSampleFile(kind: 'authentic' | 'spliced'): 
   ctx.drawImage(baseJpeg, 0, 0);
 
   if (kind === 'spliced') {
-    // Splice an uncompressed high-contrast patch saved at a mismatched compression history
     const patch = document.createElement('canvas');
     patch.width = 96;
     patch.height = 96;
@@ -72,7 +72,10 @@ export async function createSyntheticSampleFile(kind: 'authentic' | 'spliced'): 
   return new File([blob], `sample_${kind}.jpg`, { type: 'image/jpeg' });
 }
 
-/** Real client-side Canvas ELA & 8x8 block/noise forensics fallback when backend API is absent. */
+/**
+ * Client-side forensic engine: executes signal-level ELA + 8x8 block/noise forensics
+ * and runs the exported PyTorch -> ONNX TrueFrameNet model in-browser when available.
+ */
 export async function analyzeImageInBrowser(file: File): Promise<AnalysisResponse> {
   const img = await loadImageElement(file);
   const origWidth = img.naturalWidth || img.width;
@@ -150,7 +153,7 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
 
   const gridMeans = Array.from({ length: 16 }, (_, i) =>
     gridCounts[i] ? gridSums[i] / gridCounts[i] : 0,
-  ).filter((v) => v >= 0);
+  );
   const gridAvg = gridMeans.reduce((a, b) => a + b, 0) / 16;
   const spatialCv =
     Math.sqrt(gridMeans.reduce((a, v) => a + (v - gridAvg) ** 2, 0) / 16) / (gridAvg + 1e-5);
@@ -204,12 +207,19 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
   const suspiciousRegions = pVars.filter((v) => v > medianVar * 2.5 + 1e-3).length;
   const noiseScore = Math.min(100, Math.max(0, noiseCv * 26 + suspiciousRegions * 6));
 
-  const prob = Math.min(
+  const forensicProb = Math.min(
     0.99,
     Math.max(0.01, 0.5 * (elaScore / 100) + 0.25 * (blockScore / 100) + 0.25 * (noiseScore / 100)),
   );
-  const isForged = prob >= 0.5;
-  const confidence = (isForged ? prob : 1 - prob) * 100;
+
+  const onnxOut = await runOnnxTrueFrameNet(img, origWidth, origHeight);
+
+  const combinedProb = onnxOut
+    ? Math.min(0.99, Math.max(0.01, 0.75 * onnxOut.probability + 0.25 * forensicProb))
+    : forensicProb;
+  const threshold = onnxOut ? onnxOut.metadata.optimal_threshold : 0.5;
+  const isForged = combinedProb >= threshold;
+  const confidence = (isForged ? combinedProb : 1 - combinedProb) * 100;
 
   return {
     id: null,
@@ -219,13 +229,13 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
     image_url: null,
     is_forged: isForged,
     confidence: Number(confidence.toFixed(2)),
-    forgery_probability: Number((prob * 100).toFixed(2)),
-    analysis_mode: 'forensics_heuristic',
-    model_version: 'browser-forensics-v1',
-    cnn_available: false,
-    cnn_score: null,
-    localization_map_uri: null,
-    modality_gates: null,
+    forgery_probability: Number((combinedProb * 100).toFixed(2)),
+    analysis_mode: onnxOut ? 'trained_cnn+forensics' : 'forensics_heuristic',
+    model_version: onnxOut ? `${onnxOut.metadata.model_version} (ONNX Web)` : 'browser-forensics-v1',
+    cnn_available: Boolean(onnxOut),
+    cnn_score: onnxOut ? Number((onnxOut.probability * 100).toFixed(2)) : null,
+    localization_map_uri: onnxOut ? onnxOut.localizationUri : null,
+    modality_gates: onnxOut ? onnxOut.modalityGates : null,
     image_metadata: {
       width: origWidth,
       height: origHeight,
@@ -250,7 +260,9 @@ export async function analyzeImageInBrowser(file: File): Promise<AnalysisRespons
       suspicious_regions: suspiciousRegions,
     },
     findings: [
-      'Running client-side Canvas ELA (Q90), 8×8 macroblock, and Laplacian noise forensics (static browser runtime).',
+      onnxOut
+        ? `Executed PyTorch TrueFrameNet (${onnxOut.metadata.backbone}) in browser via ONNX Web + 2× TTA alongside signal forensics.`
+        : 'Executed client-side Canvas ELA (Q90), 8×8 macroblock, and Laplacian noise forensics.',
       elaScore >= 55
         ? 'Localized JPEG recompression residual variance exceeds baseline threshold.'
         : 'JPEG recompression error levels appear spatially uniform.',
